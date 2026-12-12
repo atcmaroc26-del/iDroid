@@ -122,7 +122,7 @@ stop_all
 }
 
 function Open-App {
-    Invoke-Adb shell "monkey -p $Pkg -c android.intent.category.LAUNCHER 1" | Out-Null
+    Invoke-Adb shell "am start -n $Pkg/.MainActivity" | Out-Null
 }
 
 function Test-PanelMagic {
@@ -172,21 +172,26 @@ function Assert-Attached {
     # systems must never share the prepared root's default shared-memory arena.
     $script = $DevicePrelude + @'
 
+unsafe() { echo "unsafe attachment: $*"; stop_all; exit 9; }
+kernel=$(cat "$DEV/diag-kernel.pid" 2>/dev/null || :)
+case "$kernel" in *[!0-9]*|'') unsafe "missing diagnostic launchd PID" ;; esac
+kill -0 "$kernel" 2>/dev/null || unsafe "diagnostic launchd $kernel ended"
+e=$(exe_of "$kernel" || :)
+case "$e" in */ikernel-net*) ;; *) unsafe "saved PID $kernel is not the diagnostic kernel" ;; esac
+tr '\000' '\n' < "/proc/$kernel/cmdline" 2>/dev/null | grep -q -x /sbin/launchd ||
+  unsafe "saved PID $kernel is not launchd"
+# Guest forks inherit ikernel's original host argv, so every guest's cmdline contains
+# /sbin/launchd. The saved PID identifies launchd; any packaged-kernel process is the conflict.
 normal=0; diagnostic=0
 for p in $(ps -o pid= -u "$(id -u)"); do
   e=$(exe_of "$p" || :)
-  grep -a -q /sbin/launchd "/proc/$p/cmdline" 2>/dev/null || continue
   case "$e" in
     */libikernel.so*) normal=$((normal + 1)) ;;
     */ikernel-net*) diagnostic=$((diagnostic + 1)) ;;
   esac
 done
-if [ "$normal" -ne 0 ] || [ "$diagnostic" -ne 1 ]; then
-  echo "unsafe attachment: normal=$normal diagnostic=$diagnostic"
-  stop_all
-  exit 9
-fi
-echo "attached: one diagnostic launchd"
+[ "$normal" -eq 0 ] || unsafe "packaged kernel processes=$normal"
+echo "attached: diagnostic launchd pid $kernel ($diagnostic guest processes); no packaged kernel"
 '@
     Invoke-AppSh $script
 }
