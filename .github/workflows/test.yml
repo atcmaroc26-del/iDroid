@@ -112,6 +112,16 @@ jobs:
           else
             echo "::warning::the base ($(git log -1 --format=%h "$BASE")) does not build: no comparison of base against head"
           fi
+      - name: App network diagnostic package
+        run: |
+          mkdir -p build/app-net-diagnostic
+          cp build/android/ikernel scripts/diagnose-app-net.ps1 build/app-net-diagnostic/
+          (cd build/app-net-diagnostic && sha256sum ikernel diagnose-app-net.ps1 > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-net-diagnostic
+          path: build/app-net-diagnostic/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: android-arm64

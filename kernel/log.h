@@ -18,10 +18,11 @@ enum class Log : uint32_t {
   kCaller = 1u << 6,   // with trap: the guest return address of each call
   kFrames = 1u << 7,   // the display: swaps a second and how long each waited for its picture;
                        // a moving finger's samples a second and how they were spaced
+  kNet = 1u << 8,      // network calls, endpoints, options, and guest stdout/stderr
 };
 
 extern uint32_t g_log_mask;
-// --only PROG,PROG: the detailed kinds (trap, enter, vm, path) only in these programs.
+// --only PROG,PROG: the detailed kinds (trap, enter, vm, path, net) only in these programs.
 extern char g_log_only[256];
 uint32_t g_log_full_mask();
 // Called when a process takes on a program: applies --only.

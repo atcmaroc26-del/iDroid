@@ -112,8 +112,10 @@ scripts/sym.sh 0x18053efd8          # symbolize guest address against work/fw sh
 - **Dumping guest stacks:** `adb shell kill -30 PID` (host PID of a guest process) writes
   every guest thread's PC and backtrace to the log; resolve addresses with `scripts/sym.sh`.
   Note: freezes the process for several seconds.
-- **Guest `stderr` and `os_log`:** only reach the log with `--log trap` for programs named
-  by `--only`. Add `--guest-env OS_ACTIVITY_DT_MODE=1` to route `os_log` to `stderr`.
+- **Guest `stderr` and `os_log`:** reach the log with `--log trap` or the lighter `--log net`
+  for programs named by `--only`. Add `--guest-env OS_ACTIVITY_DT_MODE=1` to route `os_log`
+  to `stderr`; `net` omits Mach/kqueue calls, packet payloads, and local Unix IPC, and caps
+  its network and guest-output records at 4,096 lines each per process.
 - **Shared arena collisions:** `scripts/run.sh` under `shell` stops any booted `shell`
   system because they share the arena. Running a standalone guest beside a booted system
   requires `--scratch DIR` (done automatically by `IDROID_TARGET=app scripts/run.sh` and

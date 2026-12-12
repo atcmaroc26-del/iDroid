@@ -21,6 +21,7 @@
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/gen/trap_names.inc"
+#include "../../kernel/log.h"
 #include "../../kernel/path.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
@@ -28,12 +29,34 @@
 namespace idroid {
 char g_exe_path[1024] = "/data/local/tmp/idroid/socktest";
 uint32_t g_log_mask = 0;
+static bool g_capture_log;
+static bool g_capture_text;
+static unsigned g_logged_lines;
+static char g_log_text[131072];
+static size_t g_log_used;
+static char g_last_log[4608];
 void logf(const char* fmt, ...) {
+  char line[4608];
   va_list ap;
   va_start(ap, fmt);
-  vfprintf(stderr, fmt, ap);
+  int n = vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
-  fputc(10, stderr);
+  if (n < 0) return;
+  if (!g_capture_log) {
+    fputs(line, stderr);
+    fputc(10, stderr);
+    return;
+  }
+  ++g_logged_lines;
+  snprintf(g_last_log, sizeof g_last_log, "%s", line);
+  if (g_capture_text && g_log_used < sizeof g_log_text - 1) {
+    size_t room = sizeof g_log_text - 1 - g_log_used;
+    size_t len = static_cast<size_t>(n) < room ? static_cast<size_t>(n) : room;
+    memcpy(g_log_text + g_log_used, line, len);
+    g_log_used += len;
+    if (g_log_used < sizeof g_log_text - 1) g_log_text[g_log_used++] = '\n';
+    g_log_text[g_log_used] = 0;
+  }
 }
 [[noreturn]] void fatal(const char* fmt, ...) {
   va_list ap;
@@ -69,6 +92,7 @@ bool is_writable_fd(int) { return false; }
 
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
+Sys resolve4(const uint64_t* a);
 }
 
 using namespace idroid;
@@ -87,6 +111,8 @@ static void check(const char* what, bool ok) {
   printf("%s: %s\n", what, ok ? "ok" : "FAILED");
   if (!ok) ++failures;
 }
+
+static bool trace_has(const char* text) { return strstr(g_log_text, text) != nullptr; }
 
 static bool guest_map() {
 #ifndef MAP_FIXED_NOREPLACE
@@ -128,6 +154,9 @@ static void darwin_in(size_t off, uint16_t port, uint32_t addr) {
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  g_capture_log = true;
+  g_capture_text = true;
+  g_log_mask = static_cast<uint32_t>(Log::kNet);
 
   // Darwin IP_BOUND_IF can select the guest's only external interface without
   // confusing that index with an Android interface. Other scopes must not become
@@ -185,6 +214,58 @@ int main() {
   r = call(B_recvfrom, {static_cast<uint64_t>(server), G(kData), 4, 0x1 /* Darwin MSG_OOB */, 0, 0});
   check("recv(MSG_OOB) returns the urgent byte",
         r.err == 0 && r.v0 == 1 && *P<char>(kData) == urgent);
+
+  check("net trace records IP_BOUND_IF set",
+        trace_has("setsockopt(fd ") && trace_has("level 0, opt 0x19, len 4) = 0, value 4 (0x4)"));
+  check("net trace records IP_BOUND_IF errors", trace_has("level 0, opt 0x19, len 4) = errno 6"));
+  check("net trace records IP_BOUND_IF get",
+        trace_has("getsockopt(fd ") && trace_has("value 0 (0)"));
+  check("net trace records IPv4 bind and getsockname",
+        trace_has("127.0.0.1:0) = 0") && trace_has("getsockname(fd "));
+  char connected[96];
+  snprintf(connected, sizeof connected, "connect(fd %d, 127.0.0.1:%u) = 0", client, ntohs(port));
+  check("net trace records IPv4 destination", trace_has(connected));
+  check("net trace omits successful stream receives", !trace_has("recvfrom("));
+
+  unsigned before_unix = g_logged_lines;
+  int local = static_cast<int>(call(B_socket, {1, SOCK_STREAM, 0}).v0);
+  int pair[2] = {-1, -1};
+  memcpy(gmem + kPeer, pair, sizeof pair);
+  r = call(B_socketpair, {1, SOCK_STREAM, 0, G(kPeer)});
+  memcpy(pair, gmem + kPeer, sizeof pair);
+  check("Unix socket fixture", local >= 0 && r.err == 0 && pair[0] >= 0 && pair[1] >= 0);
+  check("net trace omits local Unix IPC", g_logged_lines == before_unix);
+  close(local);
+  close(pair[0]);
+  close(pair[1]);
+
+  memcpy(gmem + kPeer, "127.0.0.1", 10);
+  *P<size_t>(kLen) = 16;
+  uint64_t resolve_args[8] = {};
+  resolve_args[2] = G(kData);
+  resolve_args[3] = G(kLen);
+  resolve_args[4] = G(kPeer);
+  resolve_args[5] = 9;
+  r = trap::resolve4(resolve_args);
+  check("resolve4 literal address",
+        r.err == 0 && *P<size_t>(kLen) == 4 && *P<uint8_t>(kData) == 127 &&
+        trace_has("resolve4(127.0.0.1) = 127.0.0.1"));
+
+  darwin_in(kAddr, 443, htonl(0x08080808));
+  r = call(B_sendto, {~0ull, G(kData), 1, 0, G(kAddr), 16});
+  check("net trace records send failures",
+        r.err == darwin::EBADF_ && trace_has("sendto(fd ") && trace_has("= errno 9"));
+
+  // A stuck or chatty daemon must not turn opt-in diagnosis into an unbounded log.
+  g_capture_text = false;
+  g_logged_lines = 0;
+  g_last_log[0] = 0;
+  for (int i = 0; i < 4200; ++i) call(B_listen, {static_cast<uint64_t>(listener), 8});
+  check("net trace caps its output",
+        g_logged_lines > 0 && g_logged_lines < 4200 &&
+        strstr(g_last_log, "net trace limit (4096 lines)") != nullptr);
+  g_log_mask = 0;
+  g_capture_log = false;
 
   close(server);
   close(client);

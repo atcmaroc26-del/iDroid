@@ -90,8 +90,8 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 
 | Option | Effect |
 | --- | --- |
-| `--log trap,missing,load,vm,path,enter,caller,frames` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited |
-| `--only PROG,…` | Trace only the named programs |
+| `--log trap,missing,load,vm,path,enter,caller,frames,net` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited; `net` logs IP socket setup/endpoints/options/errors, NECP, `resolve4`, and guest stdout/stderr, with separate per-process 4,096-record caps for network and guest-output records and without packet payloads or local Unix IPC |
+| `--only PROG,…` | Trace only the named programs (applies to `net` as well as `trap`, `enter`, `vm`, `path`, and `caller`) |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
@@ -100,6 +100,45 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
 | `--refresh HZ` | Panel refresh rate (default `60`): sets Core Animation's display beat for the boot, read from the argument once at startup. The Android app also requests that rate for its window and panel layer, and it moves those requests with battery saver while the guest runs (60 Hz with saver on, back to the guest's own rate with saver off). The guest's own beat stays at the boot value until reboot, which is the capped peak whether saver was on at boot or not. While saver is on the guest may pace above the 60 Hz panel until saver turns off |
+
+For a targeted network failure, use `net` without `trap`; tracing every Mach and kqueue call
+can keep a full system from reaching its Home Screen. This example records only the Store
+processes and routes their `os_log` output to the same kernel log:
+
+```sh
+scripts/boot-gpu.sh --log net --only AppStore,appstored,itunesstored,amsaccountsd,jetpackassetd \
+  --guest-env OS_ACTIVITY_DT_MODE=1
+```
+
+#### Capturing the app's prepared system from Windows
+
+On a debuggable build (`run-as dev.idroid.panel` works), a developer kernel can take over the
+app's already prepared root without replacing the APK or erasing guest data. Download and
+extract this change's Test run artifact **`app-net-diagnostic`** (not the APK artifact), open
+the installed app normally to its Home Screen once, and connect USB debugging. In the extracted
+folder, in PowerShell (`Set-ExecutionPolicy -Scope Process Bypass` permits scripts for that
+window only):
+
+```powershell
+.\diagnose-app-net.ps1 start .\ikernel
+.\diagnose-app-net.ps1 mark Today
+# Open App Store > Today and wait for its result.
+.\diagnose-app-net.ps1 mark Search
+# Search for "Apple Store" and wait for its result.
+.\diagnose-app-net.ps1 collect .\store-net
+.\diagnose-app-net.ps1 restore
+```
+
+A locally built `build/android/ikernel` and `scripts/diagnose-app-net.ps1` work the same way;
+in the larger `android-arm64` artifact the binary is `android/ikernel`.
+
+The script saves the ordinary boot's exact panel and GPU arguments, stops that boot, starts
+`files/dev/ikernel-net` with `--log net` and Store `os_log`, waits for the panel's `IDPW`
+greeting, and verifies that the app attached to that one system rather than booting another.
+`collect` writes `store-net.zip` without stopping the capture; `restore` ends the developer
+processes and opens the packaged kernel again. It does not write `ikernel.args`, change launchd
+jobs, uninstall the APK, or clear firmware/data. `-Serial SERIAL` selects a device when more
+than one is connected. Do not use an Apple ID sign-in as a network test.
 
 ### Panel settings and the input path (phone)
 
