@@ -88,6 +88,8 @@ case "$1" in
   */libgpuhost.so) echo 'gpu-host: listening on @dev.idroid.panel.gpu' >> "$D/net-diag-gpu.log" ;;
   */ikernel-net) echo 'diagnostic booted' >> "$D/net-diag.log" ;;
 esac
+# The real host stays up after listening; exiting here races start's kill -0 liveness check.
+sleep 2
 """
         )
         for tool in bindir.iterdir():
