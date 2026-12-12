@@ -45,6 +45,7 @@ T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
 constexpr uint32_t kInterfaceIndex = 4;
+constexpr int kIpBoundIf = 25;  // Darwin IP_BOUND_IF (netinet/in.h)
 constexpr int kIpOutIf = 0x25e0;
 
 // A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.
@@ -767,6 +768,28 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
       if (n) memset(gp<void>(a[3]), 0, n);
     }
+    return Sys::ok();
+  }
+  // Network.framework and resolvers can scope an IPv4 socket to en0. Android owns
+  // the real interface and route, so there is no host interface to bind for the
+  // guest's sole external interface. Accept selecting or clearing en0, but never
+  // turn an unknown or loopback-only scope into unrestricted host access. Like the
+  // other advisory policy options below, a get reports no host-level binding.
+  if (domain == AF_INET && level == IPPROTO_IP && opt == kIpBoundIf) {
+    if (!get) {
+      if (a[4] != sizeof(int32_t)) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[3], sizeof(int32_t))) return Sys::fail(d::EFAULT_);
+      int32_t index = *gp<int32_t>(a[3]);
+      return index == 0 || index == static_cast<int32_t>(kInterfaceIndex)
+                 ? Sys::ok()
+                 : Sys::fail(d::ENXIO_);
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < sizeof(int32_t)) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], sizeof(int32_t))) return Sys::fail(d::EFAULT_);
+    *gp<int32_t>(a[3]) = 0;
+    *len = sizeof(int32_t);
     return Sys::ok();
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;

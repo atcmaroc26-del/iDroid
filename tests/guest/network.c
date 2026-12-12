@@ -18,7 +18,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-enum { ip_out_if = 0x25e0 };  // Darwin private IP_OUT_IF
+enum { ip_bound_if = 25, ip_out_if = 0x25e0 };  // Darwin IP_BOUND_IF and private IP_OUT_IF
 
 // Darwin arm64 layouts and constants from net/if_mib.h, net/route.h and sys/sockio.h.
 // The iOS SDK omits the routing headers. No external connection is required.
@@ -88,6 +88,15 @@ static int interfaces(void) {
   bad |= ioctl(fd, 0xc0206922ul, data) != -1 || errno != EADDRNOTAVAIL;
   bad |= ioctl(fd, 0xc0206950ul, data) || ioctl(fd, 0xc080696eul, data);
   bad |= ioctl(fd, 0xc030694cul, data) || data[16] != (1500 & 255) || data[44] != 64;
+  int scope = (int)index, reported = -1;
+  socklen_t scope_len = sizeof reported;
+  bad |= setsockopt(fd, IPPROTO_IP, ip_bound_if, &scope, sizeof scope) ||
+         getsockopt(fd, IPPROTO_IP, ip_bound_if, &reported, &scope_len) ||
+         scope_len != sizeof reported || reported != 0;
+  scope = 0;
+  bad |= setsockopt(fd, IPPROTO_IP, ip_bound_if, &scope, sizeof scope);
+  scope = (int)index + 100;
+  bad |= setsockopt(fd, IPPROTO_IP, ip_bound_if, &scope, sizeof scope) != -1 || errno != ENXIO;
   close(fd);
   printf("interface queries: %s\n", bad ? "failed" : "ok");
   return bad;

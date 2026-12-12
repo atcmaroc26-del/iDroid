@@ -19,6 +19,7 @@
 #include <cstring>
 #include <initializer_list>
 
+#include "../../kernel/darwin.h"
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/path.h"
 #include "../../kernel/trap.h"
@@ -128,8 +129,31 @@ int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
 
+  // Darwin IP_BOUND_IF can select the guest's only external interface without
+  // confusing that index with an Android interface. Other scopes must not become
+  // an unbound host socket.
+  int scoped = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+  *P<int32_t>(kData) = 4;
+  trap::Sys r = call(B_setsockopt, {static_cast<uint64_t>(scoped), IPPROTO_IP, 25, G(kData), 4});
+  check("IP_BOUND_IF accepts en0", r.err == 0);
+  *P<int32_t>(kData) = 0;
+  r = call(B_setsockopt, {static_cast<uint64_t>(scoped), IPPROTO_IP, 25, G(kData), 4});
+  check("IP_BOUND_IF clears the scope", r.err == 0);
+  *P<int32_t>(kData) = 999;
+  r = call(B_setsockopt, {static_cast<uint64_t>(scoped), IPPROTO_IP, 25, G(kData), 4});
+  check("IP_BOUND_IF rejects an unknown interface", r.err == darwin::ENXIO_);
+  *P<int32_t>(kData) = 4;
+  r = call(B_setsockopt, {static_cast<uint64_t>(scoped), IPPROTO_IP, 25, G(kData), 3});
+  check("IP_BOUND_IF checks the value size", r.err == darwin::EINVAL_);
+  *P<int32_t>(kData) = -1;
+  *P<uint32_t>(kLen) = 4;
+  r = call(B_getsockopt, {static_cast<uint64_t>(scoped), IPPROTO_IP, 25, G(kData), G(kLen)});
+  check("IP_BOUND_IF get reports no host binding",
+        r.err == 0 && *P<uint32_t>(kLen) == 4 && *P<int32_t>(kData) == 0);
+  close(scoped);
+
   // A listener on the loopback and one connection to it.
-  trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
+  r = call(B_socket, {2, SOCK_STREAM, 0});
   int listener = static_cast<int>(r.v0);
   check("socket(AF_INET, SOCK_STREAM)", r.err == 0 && listener >= 0);
   darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
