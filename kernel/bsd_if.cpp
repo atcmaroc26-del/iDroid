@@ -228,7 +228,10 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
   std::vector<uint8_t> out;
-  const int32_t flags = 0x1 | 0x40 | 0x800 | (info.gateway ? 0x2 : 0);  // UP, DONE, STATIC, [GATEWAY]
+  // XNU's rtrequest marks every non-host default route RTF_GLOBAL; NECP turns that into
+  // IS_GLOBAL_INTERNET. Keep both views of Android's default route consistent.
+  const int32_t flags = 0x1 | 0x40 | 0x800 | 0x40000000 |
+                        (info.gateway ? 0x2 : 0);  // UP, DONE, STATIC, GLOBAL, [GATEWAY]
   const bool want_flags = (op != 2 && op != 10) || (flags & flags_arg) != 0;
   if (want_flags && info.addr && info.has_default && (af == 0 || af == 2)) {
     const bool v2 = (op == 7);

@@ -937,7 +937,11 @@ Sys necp_action(const uint64_t* a) {
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
       bool up = ipv4_route();
-      Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
+      // XNU marks a default route RTF_GLOBAL and reports it to Network.framework as
+      // NECP_CLIENT_RESULT_FLAG_IS_GLOBAL_INTERNET. IPv4 + SATISFIED alone describes a
+      // local-only path, which Internet-required services reject even when sockets work.
+      constexpr uint32_t kOnlineFlags = 0x4u | 0x20u | 0x100000u;
+      Field result[] = {{7, 4, up ? kOnlineFlags : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       if (size < sizeof result) return Sys::fail(d::ERANGE_);
       memcpy(buf, result, sizeof result);
       return Sys::ok(sizeof result);

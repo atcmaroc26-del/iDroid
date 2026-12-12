@@ -251,6 +251,37 @@ int main() {
         r.err == 0 && *P<size_t>(kLen) == 4 && *P<uint8_t>(kData) == 127 &&
         trace_has("resolve4(127.0.0.1) = 127.0.0.1"));
 
+  // Network.framework needs more than a satisfied IPv4 path: XNU marks a default route
+  // RTF_GLOBAL and reports NECP_CLIENT_RESULT_FLAG_IS_GLOBAL_INTERNET with it. Without
+  // that bit, Store services see a local-only path although host sockets can connect.
+  r = call(B_necp_open, {0, 0, 0, 0});
+  int necp = static_cast<int>(r.v0);
+  check("NECP control descriptor", r.err == 0 && necp >= 0);
+  memset(gmem + kPeer, 0, 16);
+  memset(gmem + kData, 0, 512);
+  r = call(B_necp_client_action,
+           {static_cast<uint64_t>(necp), 1, G(kPeer), 16, G(kData), 512});
+  check("NECP registers a client", r.err == 0 && !(*P<uint8_t>(kPeer + 9) & 1));
+  r = call(B_necp_client_action,
+           {static_cast<uint64_t>(necp), 4, G(kPeer), 16, G(kData), 512});
+  uint32_t path_flags = 0, policy = 0, path_index = 0, mtu = 0;
+  if (r.v0 == 36) {
+    memcpy(&path_flags, gmem + kData + 5, 4);
+    memcpy(&policy, gmem + kData + 14, 4);
+    memcpy(&path_index, gmem + kData + 23, 4);
+    memcpy(&mtu, gmem + kData + 32, 4);
+  }
+  constexpr uint32_t kHasIpv4 = 0x4, kSatisfied = 0x20, kGlobalInternet = 0x100000;
+  const uint32_t online_flags = kHasIpv4 | kSatisfied | kGlobalInternet;
+  bool path_layout = r.err == 0 && r.v0 == 36 && *P<uint8_t>(kData) == 7 &&
+                     *P<uint8_t>(kData + 9) == 2 && *P<uint8_t>(kData + 18) == 5 &&
+                     *P<uint8_t>(kData + 27) == 10 && policy == 1 && path_index == 4 && mtu == 1500;
+  check("NECP online path is IPv4, satisfied and global",
+        path_layout && path_flags == ((path_flags & kHasIpv4) ? online_flags : 0));
+  if (path_flags & kHasIpv4)
+    check("net trace records global NECP path", trace_has("route flags 0x100024"));
+  close(necp);
+
   darwin_in(kAddr, 443, htonl(0x08080808));
   r = call(B_sendto, {~0ull, G(kData), 1, 0, G(kAddr), 16});
   check("net trace records send failures",
