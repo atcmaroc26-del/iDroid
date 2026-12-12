@@ -10,9 +10,12 @@
 #   .\scripts\diagnose-app-net.ps1 collect .\store-net
 #   .\scripts\diagnose-app-net.ps1 restore
 #
-# `start` first requires one ordinary app boot, from which it takes the exact panel and GPU
-# arguments. It never writes ikernel.args and never changes the root's launchd jobs. `restore`
-# ends the developer boot and opens the packaged kernel again. Captures remain in files/.
+# `start` first requires one ordinary app boot, from which it takes the exact panel, GPU, and
+# guest-environment arguments. It adds only `--log net`: ikernel's `--only` also withholds
+# --guest-env from unnamed daemons, which makes backboardd lose Core Animation's required GPU
+# workarounds. `collect` filters a Store view afterwards and always keeps the complete raw log.
+# The script never writes ikernel.args or changes launchd jobs. `restore` ends the developer
+# boot and opens the packaged kernel again. Captures remain in files/.
 
 [CmdletBinding()]
 param(
@@ -26,7 +29,9 @@ param(
 
     [string]$Serial = $env:ANDROID_SERIAL,
 
-    [ValidatePattern('^[A-Za-z0-9_,.-]+$')]
+    # collect: programs whose guest stdout/stderr are copied into store-net.log. All [net]
+    # records are kept regardless of this list, and it is never passed as ikernel's --only.
+    [ValidatePattern('^[A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+)*$')]
     [string]$Only = "AppStore,appstored,itunesstored,amsaccountsd,jetpackassetd"
 )
 
@@ -191,6 +196,10 @@ for p in $(ps -o pid= -u "$(id -u)"); do
   esac
 done
 [ "$normal" -eq 0 ] || unsafe "packaged kernel processes=$normal"
+if grep -a -q 'abort_with_payload .*backboardd.*Metal failed to build render pipeline' "$D/net-diag.log"; then
+  echo "backboardd aborted while building its Metal pipeline; the normal boot is being restored. Run collect to keep the logs."
+  exit 8
+fi
 echo "attached: diagnostic launchd pid $kernel ($diagnostic guest processes); no packaged kernel"
 '@
     Invoke-AppSh $script
@@ -219,6 +228,41 @@ function Copy-AppFile {
         Invoke-Adb shell "rm -f '$stage'" | Out-Null
     }
     return $true
+}
+
+function Write-StoreLog {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    # Keep every network record: DNS, NECP, route, and TLS-related helpers can make the
+    # decisive connection on the Store's behalf. Bound only the copied guest output by name.
+    $names = @($Only -split ",") + @(
+        "configd", "mDNSResponder", "networkd", "nesessionmanager", "nsurlsessiond", "trustd"
+    )
+    $names = $names | Sort-Object -Unique
+    $alternation = ($names | ForEach-Object { [regex]::Escape($_) }) -join "|"
+    $outputPattern = '^\s+\[\d+ (?:\S*/)?(?:{0})\] (?:write|writev) fd [12]:' -f $alternation
+    $crashPattern = '^ikernel: (?:abort_with_payload \(pid \d+ (?:\S*/)?(?:{0})\)|guest .*\((?:\S*/)?(?:{0}) pid \d+\))' -f $alternation
+    $writer = [System.IO.File]::CreateText($Destination)
+    $total = 0
+    $selected = 0
+    try {
+        $writer.WriteLine("# Every [net] record; guest output/crashes for: $($names -join ',')")
+        $writer.WriteLine("# USER MARK lines and trace-limit notices are kept; net-diag.log is the complete raw boot log.")
+        foreach ($line in [System.IO.File]::ReadLines($Source)) {
+            $total++
+            if ($line.StartsWith("[net tid ") -or $line.StartsWith("=== USER MARK:") -or
+                $line.StartsWith("ikernel: net ") -or $line -match $outputPattern -or
+                $line -match $crashPattern) {
+                $writer.WriteLine($line)
+                $selected++
+            }
+        }
+    } finally {
+        $writer.Dispose()
+    }
+    [PSCustomObject]@{ Total = $total; Selected = $selected }
 }
 
 switch ($Action) {
@@ -299,7 +343,7 @@ echo "prepared: port=$port gpu=$([ -s "$DEV/gpu.args" ] && echo yes || echo no)"
         Stop-DeviceSystem
         $start = $DevicePrelude + @'
 
-rm -f "$D/net-diag.log" "$D/net-diag-gpu.log"
+rm -f "$D/net-diag.log" "$D/net-diag-gpu.log" "$D/net-diag-args.txt"
 if [ -s "$DEV/gpu.args" ]; then
   host=$(cat "$DEV/gpu.exe")
   [ -x "$host" ] || { echo "GPU host is not executable: $host"; exit 6; }
@@ -322,10 +366,15 @@ while IFS= read -r arg || [ -n "$arg" ]; do
   [ "$arg" != /sbin/launchd ] || break
   set -- "$@" "$arg"
 done < "$DEV/guest.args"
-(setsid "$DEV/ikernel-net" "$@" --log net --only '__ONLY__' --guest-env OS_ACTIVITY_DT_MODE=1 /sbin/launchd >> "$D/net-diag.log" 2>&1 < /dev/null & echo $! > "$DEV/diag-kernel.pid")
+# Keep the ordinary boot's --guest-env settings system-wide. In particular, --only would
+# withhold CA_DISABLE_PRECOMPILED_PIPELINES=1 from backboardd and crash-loop its Metal context.
+# Do not add OS_ACTIVITY_DT_MODE here either: an unchanged environment makes this a valid A/B
+# against the working boot. store-net.log is filtered from the process-tagged records later.
+set -- "$@" --log net /sbin/launchd
+printf '%s\n' "$DEV/ikernel-net" "$@" > "$D/net-diag-args.txt"
+(setsid "$DEV/ikernel-net" "$@" >> "$D/net-diag.log" 2>&1 < /dev/null & echo $! > "$DEV/diag-kernel.pid")
 cat "$DEV/diag.port"
 '@
-        $start = $start.Replace("__ONLY__", $Only)
         $portText = (Invoke-AppSh $start | Select-Object -Last 1).ToString().Trim()
         if ($portText -notmatch '^\d+$') { throw "Unexpected diagnostic port response: $portText" }
         Wait-DiagnosticPanel -RemotePort ([int]$portText)
@@ -339,8 +388,10 @@ cat "$DEV/diag.port"
             throw
         }
         Write-Host ""
-        Write-Host "Diagnostic boot is attached. Do not sign in to an Apple ID."
-        Write-Host "1. Run:  .\diagnose-app-net.ps1 mark Today"
+        Write-Host "Diagnostic boot is attached with the normal guest environment preserved."
+        Write-Host "Wait until the iOS Home Screen is visible. Do not sign in to an Apple ID."
+        Write-Host "If only the iDroid logo remains after 60 seconds, run collect and restore, then send the ZIP."
+        Write-Host "1. Once the Home Screen is visible, run:  .\diagnose-app-net.ps1 mark Today"
         Write-Host "2. Open App Store > Today and wait for the result (about 20 seconds)."
         Write-Host "3. Run:  .\diagnose-app-net.ps1 mark Search"
         Write-Host "4. Search for 'Apple Store' and wait another 20 seconds."
@@ -370,22 +421,25 @@ cat "$DEV/diag.port"
         Copy-AppFile -Relative "net-diag-gpu.log" -Destination (Join-Path $outDir "net-diag-gpu.log") | Out-Null
         Copy-AppFile -Relative "network-v4" -Destination (Join-Path $outDir "network-v4") | Out-Null
         Copy-AppFile -Relative "dev/guest.args" -Destination (Join-Path $outDir "boot-args.txt") | Out-Null
+        Copy-AppFile -Relative "net-diag-args.txt" -Destination (Join-Path $outDir "diagnostic-args.txt") | Out-Null
         $processScript = $DevicePrelude + @'
 
 {
   date -u
   getprop ro.product.model
   getprop ro.build.version.release
-  ps -A -o PID,CMD | grep -E 'AppStore|appstored|itunesstored|amsaccountsd|jetpackassetd|configd|mDNSResponder' || :
+  ps -o PID,CMD -u "$(id -u)"
 } > "$D/net-diag-state.txt"
 '@
         Invoke-AppSh $processScript | Out-Null
         Copy-AppFile -Relative "net-diag-state.txt" -Destination (Join-Path $outDir "state.txt") | Out-Null
+        $rawLog = Join-Path $outDir "net-diag.log"
+        $storeLog = Join-Path $outDir "store-net.log"
+        $counts = Write-StoreLog -Source $rawLog -Destination $storeLog
         $zip = "$outDir.zip"
         if (Test-Path $zip) { Remove-Item -Force $zip }
         Compress-Archive -Path (Join-Path $outDir "*") -DestinationPath $zip
-        $lines = (Get-Content -LiteralPath (Join-Path $outDir "net-diag.log") | Measure-Object -Line).Lines
-        Write-Host "Captured $lines log lines: $zip"
+        Write-Host "Captured $($counts.Total) raw log lines ($($counts.Selected) in store-net.log): $zip"
         Write-Host "Upload that ZIP. Your APK and firmware have not been replaced; run restore when finished."
     }
 

@@ -86,6 +86,8 @@ jobs:
             app/src/dev/idroid/panel/PanelPacketBatch.java \
             app/src/dev/idroid/panel/RefreshRatePolicy.java tests/host/PanelPerformanceTest.java
           java -cp build/host/java-classes dev.idroid.panel.PanelPerformanceTest
+      - name: App network diagnostic helper
+        run: python3 tests/host/test_diagnose_app_net.py
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
