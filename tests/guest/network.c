@@ -18,7 +18,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-enum { ip_out_if = 0x25e0 };  // Darwin private IP_OUT_IF
+enum { ip_bound_if = 25, ip_out_if = 0x25e0 };  // Darwin IP_BOUND_IF and private IP_OUT_IF
 
 // Darwin arm64 layouts and constants from net/if_mib.h, net/route.h and sys/sockio.h.
 // The iOS SDK omits the routing headers. No external connection is required.
@@ -66,12 +66,23 @@ static int interfaces(void) {
   route[5] = 0;
   len = sizeof data;
   bad |= sysctl(route, 6, data, &len, NULL, 0) || (len && data[4] != index);
+  size_t default_len = len;
+  uint32_t route_flags = 0;
+  if (len >= 12) memcpy(&route_flags, data + 8, sizeof route_flags);
+  const uint32_t rtf_global = 0x40000000u;  // XNU sets this on every non-host default route
   if (gateway_len) {
     bad |= len != 140 || !(data[8] & 2) || data[109] != AF_INET;
   } else if (len) {
     bad |= len != 144 || (data[8] & 2) || data[109] != AF_LINK || data[110] != index;
     printf("direct default link %u\n", data[110]);
   }
+  bad |= default_len && !(route_flags & rtf_global);
+  // A route query by RTF_GLOBAL must find the same default route, as NECP's does.
+  route[4] = 2;
+  route[5] = (int)rtf_global;
+  len = sizeof data;
+  bad |= sysctl(route, 6, data, &len, NULL, 0) ||
+         (default_len ? (len != default_len || data[4] != index) : len != 0);
 
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) return 1;
@@ -88,6 +99,15 @@ static int interfaces(void) {
   bad |= ioctl(fd, 0xc0206922ul, data) != -1 || errno != EADDRNOTAVAIL;
   bad |= ioctl(fd, 0xc0206950ul, data) || ioctl(fd, 0xc080696eul, data);
   bad |= ioctl(fd, 0xc030694cul, data) || data[16] != (1500 & 255) || data[44] != 64;
+  int scope = (int)index, reported = -1;
+  socklen_t scope_len = sizeof reported;
+  bad |= setsockopt(fd, IPPROTO_IP, ip_bound_if, &scope, sizeof scope) ||
+         getsockopt(fd, IPPROTO_IP, ip_bound_if, &reported, &scope_len) ||
+         scope_len != sizeof reported || reported != 0;
+  scope = 0;
+  bad |= setsockopt(fd, IPPROTO_IP, ip_bound_if, &scope, sizeof scope);
+  scope = (int)index + 100;
+  bad |= setsockopt(fd, IPPROTO_IP, ip_bound_if, &scope, sizeof scope) != -1 || errno != ENXIO;
   close(fd);
   printf("interface queries: %s\n", bad ? "failed" : "ok");
   return bad;

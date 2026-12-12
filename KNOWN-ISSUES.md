@@ -51,7 +51,13 @@ Still open in v0.5 and on `main`:
 - **Android's navigation gestures get in the way of iOS's** swipe up from the bottom and its
   swipes down from the top: #87. For the Home Screen, v0.5 takes a Back gesture from the right
   edge of the screen, or the Back button. A swipe an iOS app takes from the right edge itself
-  (Safari's forward) does not reach it for that.
+  (Safari's forward) does not reach it for that. On hosts that intercept the bottom and side
+  swipes outright (such as ColorOS), Settings → Panel → Guest navigation adds an opt-in bar
+  above Android's gesture zone with iOS Back, Home, and App Switcher, plus an Android Home
+  button as a reliable way out. Switching Android to three-button navigation (and turning off
+  ColorOS's Smart Sidebar for side swipes) also avoids the interception; an app cannot change
+  that system navigation mode itself, so Settings → Panel → Android navigation only opens the
+  system's setting.
 
 ## How long it takes
 

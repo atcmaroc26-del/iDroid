@@ -71,6 +71,14 @@ namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
 
+std::atomic<unsigned> g_net_output_records{0};
+bool net_output_record() {
+  unsigned n = g_net_output_records.fetch_add(1, std::memory_order_relaxed);
+  if (n == 4096)
+    logf("ikernel: net guest output limit (4096 records) reached; further stdout/stderr records suppressed");
+  return n < 4096;
+}
+
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
@@ -1127,13 +1135,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_write: case B_write_nocancel: {
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
       if (net_route_fd(static_cast<int>(a[0]))) return net_route_write(static_cast<int>(a[0]), a[1], a[2]);
-      if (log_on(Log::kTrap) && a[2] < 1024) {
+      bool trap_text = log_on(Log::kTrap) && a[2] < 1024;
+      bool net_text = !trap_text && log_on(Log::kNet) && (a[0] == 1 || a[0] == 2) &&
+                      net_output_record();
+      if (trap_text || net_text) {
         char t[200];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
         memcpy(t, gp<char>(a[1]), m);
         for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
         t[m] = 0;
-        logf("  write fd %d: %s", static_cast<int>(a[0]), t);
+        logf("  [%d %s] write fd %d: %s", proc::self_pid(), g_exe_path,
+             static_cast<int>(a[0]), t);
       }
       long r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && net_lo_reconnect(static_cast<int>(a[0]))) r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
@@ -1175,15 +1187,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_writev: case B_writev_nocancel: {
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
-      if (log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2)) {
+      if ((log_on(Log::kTrap) || log_on(Log::kNet)) && (a[0] == 1 || a[0] == 2)) {
+        bool trap_text = log_on(Log::kTrap);
         const iovec* v = gp<iovec>(a[1]);
         for (int k = 0; k < static_cast<int>(a[2]) && k < 8; ++k) {
+          if (!trap_text && !net_output_record()) continue;
           char t[600];
           size_t m = v[k].iov_len < sizeof t - 1 ? v[k].iov_len : sizeof t - 1;
           memcpy(t, v[k].iov_base, m);
           for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
           t[m] = 0;
-          logf("  writev fd %d: %s", static_cast<int>(a[0]), t);
+          logf("  [%d %s] writev fd %d: %s", proc::self_pid(), g_exe_path,
+               static_cast<int>(a[0]), t);
         }
       }
       long r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));

@@ -90,16 +90,95 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 
 | Option | Effect |
 | --- | --- |
-| `--log trap,missing,load,vm,path,enter,caller,frames` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited |
-| `--only PROG,…` | Trace only the named programs |
-| `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
+| `--log trap,missing,load,vm,path,enter,caller,frames,net` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited; `net` logs IP socket setup/endpoints/options/errors, NECP, `resolve4`, and guest stdout/stderr, with separate per-process 4,096-record caps for network and guest-output records and without packet payloads or local Unix IPC |
+| `--only PROG,…` | Trace and probe only the named programs (applies to `net` as well as `trap`, `enter`, `vm`, `path`, and `caller`); also limits every `--guest-env` to those programs |
+| `--guest-env K=V` | Add an environment variable to every program, or only those named by `--only` (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
 | `--panel-port N` | TCP port for the panel link (`0` disables it) |
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
-| `--refresh HZ` | Panel refresh rate (default `60`): caps Core Animation's display beat and requests that refresh rate from Android |
+| `--refresh HZ` | Panel refresh rate (default `60`): sets Core Animation's display beat for the boot, read from the argument once at startup. The Android app also requests that rate for its window and panel layer, and it moves those requests with battery saver while the guest runs (60 Hz with saver on, back to the guest's own rate with saver off). The guest's own beat stays at the boot value until reboot, which is the capped peak whether saver was on at boot or not. While saver is on the guest may pace above the 60 Hz panel until saver turns off |
+
+For a targeted network failure, use `net` without `trap`; tracing every Mach and kqueue call
+can keep a full system from reaching its Home Screen. On a full GPU boot, **do not add
+`--only`**: it also withholds `boot-gpu.sh`'s `--guest-env` workarounds from every unnamed
+program. In particular, `backboardd` then loses `CA_DISABLE_PRECOMPILED_PIPELINES=1`, builds
+Core Animation's unsupported in-place framebuffer pipeline, and crash-loops before the Home
+Screen. Keep the normal environment and filter the `[net tid … /path/program]` records after
+the capture instead:
+
+```sh
+scripts/boot-gpu.sh --log net
+```
+
+Every process has separate 4,096-record network and guest-output limits. `OS_ACTIVITY_DT_MODE=1`
+is useful for a targeted standalone daemon run, but omit it for a full-system A/B capture so
+the diagnostic boot differs from the working boot only in `--log net`.
+
+#### Capturing the app's prepared system from Windows
+
+On a debuggable build (`run-as dev.idroid.panel` works), a developer kernel can take over the
+app's already prepared root without replacing the APK or erasing guest data. Download and
+extract this change's Test run artifact **`app-net-diagnostic`** (not the APK artifact), open
+the installed app normally to its Home Screen once, and connect USB debugging. In the extracted
+folder, in PowerShell (`Set-ExecutionPolicy -Scope Process Bypass` permits scripts for that
+window only):
+
+```powershell
+.\diagnose-app-net.ps1 start .\ikernel
+.\diagnose-app-net.ps1 mark Today
+# Open App Store > Today and wait for its result.
+.\diagnose-app-net.ps1 mark Search
+# Search for "Apple Store" and wait for its result.
+.\diagnose-app-net.ps1 collect .\store-net
+.\diagnose-app-net.ps1 restore
+```
+
+A locally built `build/android/ikernel` and `scripts/diagnose-app-net.ps1` work the same way;
+in the larger `android-arm64` artifact the binary is `android/ikernel`.
+
+The script saves the ordinary boot's exact panel, GPU, and guest-environment arguments, stops
+that boot, and starts `files/dev/ikernel-net` with only `--log net` added. It waits for the
+panel's `IDPW` greeting, verifies that the app attached to that one system rather than booting
+another, and rejects the known `backboardd` Metal crash-loop instead of leaving the screen stuck.
+Wait for a visible Home Screen before marking **Today** and **Search**.
+
+`collect` writes `store-net.zip` without stopping the capture. It contains the complete
+`net-diag.log`, a filtered `store-net.log` (all `[net]` records plus Store/network-daemon output),
+the normal and effective diagnostic argv, GPU log, network configuration, and all app-user
+processes. `-Only PROG,…` changes which programs' stdout/stderr enter `store-net.log`; it never
+changes the boot environment. `restore` ends the developer processes and opens the packaged
+kernel again. The script does not write `ikernel.args`, change launchd jobs, uninstall the APK,
+or clear firmware/data. `-Serial SERIAL` selects a device when more than one is connected. Do
+not use an Apple ID sign-in as a network test.
+
+### Panel settings and the input path (phone)
+
+- **Refresh cap** (`panel`/`refresh-cap`: Automatic `0`, Stable `60`, or `120`, chosen by
+  `RefreshRatePolicy`). The app requests the highest same-resolution mode that is within both
+  the display's peak and the cap; an advertised fractional rate (119.88 Hz) is kept rather than
+  rounded. Dynamic battery saver still caps the live window/layer request to 60 Hz, but the
+  guest's Core Animation beat is fixed at boot (`--refresh`), so changing the cap for the guest's
+  own pacing needs a reboot. Stable 60 is an A/B diagnostic for frame-pacing problems, not a
+  default: it cannot fix a GPU completion-wait or render-pass bottleneck by itself.
+- **Touch batching and reconnects** (`PanelPacketBatch`, `PanelLink`). One `ACTION_MOVE`
+  replays every historical sample in order, each with its own `TIME`, as a single queued write;
+  the writer coalesces only packets already queued (never waiting to fill a batch). Every queued
+  packet carries the connection generation it was created on: after a reconnect, a stale packet
+  is dropped rather than sent to the new server, and the new connection's head packet is left
+  queued. `PanelPerformanceTest` (host JVM) covers the wire format, coalescing bound, reconnect
+  generations, and refresh caps; `tests/host/panelinputtest.cpp` covers the kernel's decoder
+  against fragmented and coalesced streams.
+- **Guest navigation bar** (`panel`/`guest-navigation`, off by default; `GuestNavigationBar`).
+  Reserves stable space above Android's bottom gesture zone (using ignoring-visibility insets so
+  a transient system-bar peek does not resize the `SurfaceView`), and hides in picture-in-picture.
+  Back synthesizes a left-edge swipe, Home sends HID consumer `0x40` down/up, and App Switcher a
+  bottom-edge swipe with a hold; each holds a finger slot invalidated by a serial on any real
+  touch, disconnect, Home, or backgrounding. The fourth button cancels guest touches and calls
+  `moveTaskToBack`. None of these change Android's own navigation mode, and their gesture
+  acceptance on a given guest/host needs on-device confirmation.
 
 ## Panel link & audio link (`tools/panel.py`)
 
@@ -177,8 +256,12 @@ host scripts. To add a new patch to the shared cache:
 - **Guest backtraces via `kill -30`:** `adb shell kill -30 PID` (using the *host* PID of a
   guest process) dumps every guest thread's PC and stack frames to the log; resolve them
   with `scripts/sym.sh`. Note that it freezes the process for several seconds.
-- **Guest `stderr` and `os_log`:** reach the log only when `--log trap` is enabled for the
-  programs listed in `--only` (add `--guest-env OS_ACTIVITY_DT_MODE=1` for `os_log`).
+- **Guest `stderr` and `os_log`:** reach the log with `--log trap` or the lighter `--log net`
+  (add `--guest-env OS_ACTIVITY_DT_MODE=1` for `os_log`).
+- **`--only` also scopes `--guest-env`:** it is not only a log filter. On a full GPU boot it
+  removes Core Animation/RenderBox's required environment from `backboardd` and SpringBoard
+  unless they are named, causing Metal crash-loops or black rendering. For a full-system
+  network capture, use `--log net` without `--only` and filter process-tagged lines offline.
 - **`run.sh` vs booted system:** under `IDROID_TARGET=shell`, `scripts/run.sh` kills any
   booted `shell` system because both share the same arena directory. Running beside a booted
   system requires `--scratch` (handled automatically by `IDROID_TARGET=app scripts/run.sh`

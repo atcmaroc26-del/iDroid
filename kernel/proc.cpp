@@ -184,6 +184,8 @@ bool only_matches(const char* gpath) {
 // The strings added to a program's environment, into `out` (room for 17): the --guest-env
 // ones, or none of them when --only names other programs (some daemons do not survive a
 // changed environment), and the panel's, which every program gets. Returns how many.
+// Consequently --only must not be used merely to filter a full GPU boot's log: it would also
+// withhold boot-gpu.sh's Core Animation environment from backboardd and crash-loop Metal.
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
   if (only_matches(gpath))

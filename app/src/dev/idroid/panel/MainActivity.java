@@ -34,6 +34,8 @@ public final class MainActivity extends Activity {
     private float sentVolume = -1;   // what the phone last told iOS
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+    private android.widget.LinearLayout phoneRoot;
+    private GuestNavigationBar guestNavigation;
     private HomeReady homeReady;
     private boolean watch;
     private boolean mac;
@@ -98,7 +100,13 @@ public final class MainActivity extends Activity {
         else if (mac) setContentView(withMacControls(panel));
         else if (device == Device.PAD) setContentView(panel.withZoomButton());
         else {
-            setContentView(panel);
+            phoneRoot = new android.widget.LinearLayout(this);
+            phoneRoot.setOrientation(android.widget.LinearLayout.VERTICAL);
+            phoneRoot.setBackgroundColor(android.graphics.Color.BLACK);
+            phoneRoot.addView(panel, new android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+            setContentView(phoneRoot);
+            syncGuestNavigation();
             if (hasPip(this)) panel.onLayout(this::updatePip);
         }
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
@@ -116,6 +124,31 @@ public final class MainActivity extends Activity {
         Installer.handle(this, intent);
     }
 
+    /** Adds or removes the optional bar in place; the panel and its PanelLink stay alive. */
+    private void syncGuestNavigation() {
+        if (phoneRoot == null) return;
+        boolean wanted = GuestNavigationBar.enabled(this);
+        if (wanted == (guestNavigation != null)) return;
+        if (!wanted) {
+            phoneRoot.removeView(guestNavigation);
+            guestNavigation = null;
+            return;
+        }
+        guestNavigation = new GuestNavigationBar(this, new GuestNavigationBar.Listener() {
+            @Override public void onGuestBack() { panel.guestBack(); }
+            @Override public void onGuestHome() { panel.guestHome(); }
+            @Override public void onGuestRecents() { panel.guestRecents(); }
+            @Override public void onAndroidHome() {
+                panel.cancelTouches();
+                moveTaskToBack(true);
+            }
+        });
+        guestNavigation.setVisibility(isInPictureInPictureMode() ? View.GONE : View.VISIBLE);
+        phoneRoot.addView(guestNavigation, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+    }
+
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
     private void backWithoutGesture() {
         if (macControls != null && macControls.isKeyboardOpen()) {
@@ -125,8 +158,7 @@ public final class MainActivity extends Activity {
         if (mac || !panel.showsIos()) {
             moveTaskToBack(true);
         } else {
-            link.key(PanelLink.USAGE_HOME, true);
-            link.key(PanelLink.USAGE_HOME, false);
+            panel.guestHome();
         }
     }
 
@@ -364,6 +396,8 @@ public final class MainActivity extends Activity {
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         if (panel == null) return;
+        // The bar is for the full screen; in a small PiP window it would cover the guest.
+        if (guestNavigation != null) guestNavigation.setVisibility(small ? View.GONE : View.VISIBLE);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
             panel.cancelTouches();
@@ -383,6 +417,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        syncGuestNavigation();
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
         WindowBrightness.apply(this);

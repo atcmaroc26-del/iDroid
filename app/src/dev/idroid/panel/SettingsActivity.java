@@ -183,6 +183,23 @@ public final class SettingsActivity extends Activity {
                     getString(on ? R.string.settings_watch_charger_on : R.string.settings_watch_charger_off),
                     v -> { BatteryLink.setWatchOnCharger(this, !on); go(Page.MAIN); });
         }
+        if (current == Device.PHONE) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            int cap = RefreshRatePolicy.sanitize(prefs.getInt(RefreshRatePolicy.KEY, RefreshRatePolicy.AUTO));
+            g = group(getString(R.string.settings_panel));
+            row(g, getString(R.string.settings_refresh),
+                    getString(R.string.settings_refresh_detail, getString(refreshLabel(cap))),
+                    v -> chooseRefreshRate(cap));
+            boolean navigation = GuestNavigationBar.enabled(this);
+            row(g, getString(R.string.settings_guest_nav),
+                    getString(navigation ? R.string.settings_guest_nav_on : R.string.settings_guest_nav_off),
+                    v -> {
+                        prefs.edit().putBoolean(GuestNavigationBar.KEY, !navigation).apply();
+                        render();
+                    });
+            row(g, getString(R.string.settings_android_nav), getString(R.string.settings_android_nav_detail),
+                    v -> showNavigationHelp());
+        }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
         android.widget.Switch follow = WindowBrightness.controls(this, null, brightness);
@@ -205,6 +222,47 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private static int refreshLabel(int cap) {
+        if (cap == 60) return R.string.settings_refresh_60;
+        if (cap == 120) return R.string.settings_refresh_120;
+        return R.string.settings_refresh_auto;
+    }
+
+    private void chooseRefreshRate(int current) {
+        final int[] values = {RefreshRatePolicy.AUTO, 60, 120};
+        String[] labels = new String[values.length];
+        int selected = 0;
+        for (int i = 0; i < values.length; ++i) {
+            labels[i] = getString(refreshLabel(values[i]));
+            if (values[i] == current) selected = i;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.settings_refresh)
+                .setSingleChoiceItems(labels, selected, (dialog, which) -> {
+                    getSharedPreferences(RefreshRatePolicy.PREFS, MODE_PRIVATE).edit()
+                            .putInt(RefreshRatePolicy.KEY, values[which]).apply();
+                    dialog.dismiss();
+                    render();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void showNavigationHelp() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.navigation_help_title)
+                .setMessage(R.string.navigation_help_body)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.navigation_help_open, (dialog, which) -> {
+                    try {
+                        startActivity(new android.content.Intent("com.android.settings.NAVIGATION_MODE_SETTINGS"));
+                    } catch (android.content.ActivityNotFoundException | SecurityException e) {
+                        startActivity(new android.content.Intent(android.provider.Settings.ACTION_SETTINGS));
+                    }
+                })
+                .show();
     }
 
     private void chooseTurnipMode(Gpu.TurnipMode current) {

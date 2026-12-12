@@ -71,6 +71,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace idroid::hostlink {
 
@@ -91,6 +92,110 @@ struct Input {
   uint64_t time_ns;  // touch, sensor, device motion: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
+
+inline constexpr uint32_t kTouchMagic = 0x43544449;        // 'IDTC'
+inline constexpr uint32_t kKeyMagic = 0x594b4449;          // 'IDKY'
+inline constexpr uint32_t kWheelMagic = 0x52434449;        // 'IDCR'
+inline constexpr uint32_t kTimeMagic = 0x4d544449;         // 'IDTM'
+inline constexpr uint32_t kNoPicturesMagic = 0x504e4449;   // 'IDNP'
+inline constexpr uint32_t kSensorMagic = 0x4e534449;       // 'IDSN'
+inline constexpr uint32_t kDeviceMotionMagic = 0x4d444449; // 'IDDM'
+
+enum class InputDecode { kNeedMore, kReady, kControl, kInvalid };
+
+// A client's input stream: any number of packets a recv brought, and any packet split between
+// two. The buffer is bounded and the largest packet is 48 bytes, so a full buffer always makes
+// progress before the next read. Kept here so the wire framing has a host-side unit test.
+class InputStream {
+ public:
+  uint8_t* write_ptr() {
+    compact();
+    return bytes_ + end_;
+  }
+  size_t write_space() {
+    // Also compact here: recv(fd, write_ptr(), write_space(), 0) may evaluate its arguments
+    // in either order, and neither order may observe a full tail before the other compacts it.
+    compact();
+    return sizeof bytes_ - end_;
+  }
+  void wrote(size_t n) { end_ += n; }
+
+  InputDecode next(int source, Input* out, bool* pictures_changed, bool* host_shown) {
+    const size_t available = end_ - begin_;
+    if (available < 4) return InputDecode::kNeedMore;
+    uint32_t magic;
+    memcpy(&magic, bytes_ + begin_, 4);
+    const size_t size = magic == kDeviceMotionMagic ? 48 : 20;
+    if (magic != kTouchMagic && magic != kKeyMagic && magic != kWheelMagic && magic != kTimeMagic &&
+        magic != kNoPicturesMagic && magic != kSensorMagic && magic != kDeviceMotionMagic) {
+      begin_ = end_ = 0;
+      return InputDecode::kInvalid;
+    }
+    if (available < size) {
+      compact();
+      return InputDecode::kNeedMore;
+    }
+    const uint8_t* pkt = bytes_ + begin_;
+    uint32_t w[4];
+    memcpy(w, pkt + 4, 16);
+    begin_ += size;
+    if (begin_ == end_) begin_ = end_ = 0;
+    if (magic == kTimeMagic) {
+      memcpy(&at_, &w[0], 8);
+      return InputDecode::kControl;
+    }
+    if (magic == kNoPicturesMagic) {
+      *host_shown = w[0] == 0;
+      *pictures_changed = true;
+      return InputDecode::kControl;
+    }
+    *out = Input{};
+    out->source = source;
+    if (magic == kTouchMagic) {
+      out->kind = Input::kTouch;
+      out->a = w[0];
+      out->b = w[1];
+      memcpy(&out->x, &w[2], 4);
+      memcpy(&out->y, &w[3], 4);
+      out->time_ns = at_;
+    } else if (magic == kSensorMagic) {
+      out->kind = Input::kSensor;
+      out->a = w[0];
+      memcpy(&out->x, &w[1], 4);
+      memcpy(&out->y, &w[2], 4);
+      memcpy(&out->z, &w[3], 4);
+      out->time_ns = at_;
+    } else if (magic == kDeviceMotionMagic) {
+      out->kind = Input::kDeviceMotion;
+      memcpy(out->motion, w, 16);
+      memcpy(out->motion + 4, pkt + 20, 24);
+      out->time_ns = at_;
+    } else if (magic == kKeyMagic) {
+      out->kind = Input::kKey;
+      out->a = w[0] << 16 | (w[1] & 0xffff);
+      out->b = w[2];
+    } else {
+      out->kind = Input::kWheel;
+      memcpy(&out->y, &w[0], 4);
+    }
+    return InputDecode::kReady;
+  }
+
+ private:
+  void compact() {
+    if (begin_ == end_) {
+      begin_ = end_ = 0;
+    } else if (begin_ && end_ == sizeof bytes_) {
+      memmove(bytes_, bytes_ + begin_, end_ - begin_);
+      end_ -= begin_;
+      begin_ = 0;
+    }
+  }
+
+  uint8_t bytes_[4096];
+  size_t begin_ = 0, end_ = 0;
+  uint64_t at_ = 0;
+};
 
 // Starts serving (once per process). Input goes to the sink, on the link's thread.
 void start();

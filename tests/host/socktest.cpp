@@ -19,7 +19,9 @@
 #include <cstring>
 #include <initializer_list>
 
+#include "../../kernel/darwin.h"
 #include "../../kernel/gen/trap_names.inc"
+#include "../../kernel/log.h"
 #include "../../kernel/path.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
@@ -27,12 +29,34 @@
 namespace idroid {
 char g_exe_path[1024] = "/data/local/tmp/idroid/socktest";
 uint32_t g_log_mask = 0;
+static bool g_capture_log;
+static bool g_capture_text;
+static unsigned g_logged_lines;
+static char g_log_text[131072];
+static size_t g_log_used;
+static char g_last_log[4608];
 void logf(const char* fmt, ...) {
+  char line[4608];
   va_list ap;
   va_start(ap, fmt);
-  vfprintf(stderr, fmt, ap);
+  int n = vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
-  fputc(10, stderr);
+  if (n < 0) return;
+  if (!g_capture_log) {
+    fputs(line, stderr);
+    fputc(10, stderr);
+    return;
+  }
+  ++g_logged_lines;
+  snprintf(g_last_log, sizeof g_last_log, "%s", line);
+  if (g_capture_text && g_log_used < sizeof g_log_text - 1) {
+    size_t room = sizeof g_log_text - 1 - g_log_used;
+    size_t len = static_cast<size_t>(n) < room ? static_cast<size_t>(n) : room;
+    memcpy(g_log_text + g_log_used, line, len);
+    g_log_used += len;
+    if (g_log_used < sizeof g_log_text - 1) g_log_text[g_log_used++] = '\n';
+    g_log_text[g_log_used] = 0;
+  }
 }
 [[noreturn]] void fatal(const char* fmt, ...) {
   va_list ap;
@@ -68,6 +92,7 @@ bool is_writable_fd(int) { return false; }
 
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
+Sys resolve4(const uint64_t* a);
 }
 
 using namespace idroid;
@@ -86,6 +111,8 @@ static void check(const char* what, bool ok) {
   printf("%s: %s\n", what, ok ? "ok" : "FAILED");
   if (!ok) ++failures;
 }
+
+static bool trace_has(const char* text) { return strstr(g_log_text, text) != nullptr; }
 
 static bool guest_map() {
 #ifndef MAP_FIXED_NOREPLACE
@@ -127,9 +154,35 @@ static void darwin_in(size_t off, uint16_t port, uint32_t addr) {
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  g_capture_log = true;
+  g_capture_text = true;
+  g_log_mask = static_cast<uint32_t>(Log::kNet);
+
+  // Darwin IP_BOUND_IF can select the guest's only external interface without
+  // confusing that index with an Android interface. Other scopes must not become
+  // an unbound host socket.
+  int scoped = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+  *P<int32_t>(kData) = 4;
+  trap::Sys r = call(B_setsockopt, {static_cast<uint64_t>(scoped), IPPROTO_IP, 25, G(kData), 4});
+  check("IP_BOUND_IF accepts en0", r.err == 0);
+  *P<int32_t>(kData) = 0;
+  r = call(B_setsockopt, {static_cast<uint64_t>(scoped), IPPROTO_IP, 25, G(kData), 4});
+  check("IP_BOUND_IF clears the scope", r.err == 0);
+  *P<int32_t>(kData) = 999;
+  r = call(B_setsockopt, {static_cast<uint64_t>(scoped), IPPROTO_IP, 25, G(kData), 4});
+  check("IP_BOUND_IF rejects an unknown interface", r.err == darwin::ENXIO_);
+  *P<int32_t>(kData) = 4;
+  r = call(B_setsockopt, {static_cast<uint64_t>(scoped), IPPROTO_IP, 25, G(kData), 3});
+  check("IP_BOUND_IF checks the value size", r.err == darwin::EINVAL_);
+  *P<int32_t>(kData) = -1;
+  *P<uint32_t>(kLen) = 4;
+  r = call(B_getsockopt, {static_cast<uint64_t>(scoped), IPPROTO_IP, 25, G(kData), G(kLen)});
+  check("IP_BOUND_IF get reports no host binding",
+        r.err == 0 && *P<uint32_t>(kLen) == 4 && *P<int32_t>(kData) == 0);
+  close(scoped);
 
   // A listener on the loopback and one connection to it.
-  trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
+  r = call(B_socket, {2, SOCK_STREAM, 0});
   int listener = static_cast<int>(r.v0);
   check("socket(AF_INET, SOCK_STREAM)", r.err == 0 && listener >= 0);
   darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
@@ -161,6 +214,89 @@ int main() {
   r = call(B_recvfrom, {static_cast<uint64_t>(server), G(kData), 4, 0x1 /* Darwin MSG_OOB */, 0, 0});
   check("recv(MSG_OOB) returns the urgent byte",
         r.err == 0 && r.v0 == 1 && *P<char>(kData) == urgent);
+
+  check("net trace records IP_BOUND_IF set",
+        trace_has("setsockopt(fd ") && trace_has("level 0, opt 0x19, len 4) = 0, value 4 (0x4)"));
+  check("net trace records IP_BOUND_IF errors", trace_has("level 0, opt 0x19, len 4) = errno 6"));
+  check("net trace records IP_BOUND_IF get",
+        trace_has("getsockopt(fd ") && trace_has("value 0 (0)"));
+  check("net trace records IPv4 bind and getsockname",
+        trace_has("127.0.0.1:0) = 0") && trace_has("getsockname(fd "));
+  char connected[96];
+  snprintf(connected, sizeof connected, "connect(fd %d, 127.0.0.1:%u) = 0", client, ntohs(port));
+  check("net trace records IPv4 destination", trace_has(connected));
+  check("net trace omits successful stream receives", !trace_has("recvfrom("));
+
+  unsigned before_unix = g_logged_lines;
+  int local = static_cast<int>(call(B_socket, {1, SOCK_STREAM, 0}).v0);
+  int pair[2] = {-1, -1};
+  memcpy(gmem + kPeer, pair, sizeof pair);
+  r = call(B_socketpair, {1, SOCK_STREAM, 0, G(kPeer)});
+  memcpy(pair, gmem + kPeer, sizeof pair);
+  check("Unix socket fixture", local >= 0 && r.err == 0 && pair[0] >= 0 && pair[1] >= 0);
+  check("net trace omits local Unix IPC", g_logged_lines == before_unix);
+  close(local);
+  close(pair[0]);
+  close(pair[1]);
+
+  memcpy(gmem + kPeer, "127.0.0.1", 10);
+  *P<size_t>(kLen) = 16;
+  uint64_t resolve_args[8] = {};
+  resolve_args[2] = G(kData);
+  resolve_args[3] = G(kLen);
+  resolve_args[4] = G(kPeer);
+  resolve_args[5] = 9;
+  r = trap::resolve4(resolve_args);
+  check("resolve4 literal address",
+        r.err == 0 && *P<size_t>(kLen) == 4 && *P<uint8_t>(kData) == 127 &&
+        trace_has("resolve4(127.0.0.1) = 127.0.0.1"));
+
+  // Network.framework needs more than a satisfied IPv4 path: XNU marks a default route
+  // RTF_GLOBAL and reports NECP_CLIENT_RESULT_FLAG_IS_GLOBAL_INTERNET with it. Without
+  // that bit, Store services see a local-only path although host sockets can connect.
+  r = call(B_necp_open, {0, 0, 0, 0});
+  int necp = static_cast<int>(r.v0);
+  check("NECP control descriptor", r.err == 0 && necp >= 0);
+  memset(gmem + kPeer, 0, 16);
+  memset(gmem + kData, 0, 512);
+  r = call(B_necp_client_action,
+           {static_cast<uint64_t>(necp), 1, G(kPeer), 16, G(kData), 512});
+  check("NECP registers a client", r.err == 0 && !(*P<uint8_t>(kPeer + 9) & 1));
+  r = call(B_necp_client_action,
+           {static_cast<uint64_t>(necp), 4, G(kPeer), 16, G(kData), 512});
+  uint32_t path_flags = 0, policy = 0, path_index = 0, mtu = 0;
+  if (r.v0 == 36) {
+    memcpy(&path_flags, gmem + kData + 5, 4);
+    memcpy(&policy, gmem + kData + 14, 4);
+    memcpy(&path_index, gmem + kData + 23, 4);
+    memcpy(&mtu, gmem + kData + 32, 4);
+  }
+  constexpr uint32_t kHasIpv4 = 0x4, kSatisfied = 0x20, kGlobalInternet = 0x100000;
+  const uint32_t online_flags = kHasIpv4 | kSatisfied | kGlobalInternet;
+  bool path_layout = r.err == 0 && r.v0 == 36 && *P<uint8_t>(kData) == 7 &&
+                     *P<uint8_t>(kData + 9) == 2 && *P<uint8_t>(kData + 18) == 5 &&
+                     *P<uint8_t>(kData + 27) == 10 && policy == 1 && path_index == 4 && mtu == 1500;
+  check("NECP online path is IPv4, satisfied and global",
+        path_layout && path_flags == ((path_flags & kHasIpv4) ? online_flags : 0));
+  if (path_flags & kHasIpv4)
+    check("net trace records global NECP path", trace_has("route flags 0x100024"));
+  close(necp);
+
+  darwin_in(kAddr, 443, htonl(0x08080808));
+  r = call(B_sendto, {~0ull, G(kData), 1, 0, G(kAddr), 16});
+  check("net trace records send failures",
+        r.err == darwin::EBADF_ && trace_has("sendto(fd ") && trace_has("= errno 9"));
+
+  // A stuck or chatty daemon must not turn opt-in diagnosis into an unbounded log.
+  g_capture_text = false;
+  g_logged_lines = 0;
+  g_last_log[0] = 0;
+  for (int i = 0; i < 4200; ++i) call(B_listen, {static_cast<uint64_t>(listener), 8});
+  check("net trace caps its output",
+        g_logged_lines > 0 && g_logged_lines < 4200 &&
+        strstr(g_last_log, "net trace limit (4096 lines)") != nullptr);
+  g_log_mask = 0;
+  g_capture_log = false;
 
   close(server);
   close(client);

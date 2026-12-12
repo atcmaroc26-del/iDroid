@@ -11,6 +11,7 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -45,6 +46,7 @@ T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
 constexpr uint32_t kInterfaceIndex = 4;
+constexpr int kIpBoundIf = 25;  // Darwin IP_BOUND_IF (netinet/in.h)
 constexpr int kIpOutIf = 0x25e0;
 
 // A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.
@@ -769,6 +771,28 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  // Network.framework and resolvers can scope an IPv4 socket to en0. Android owns
+  // the real interface and route, so there is no host interface to bind for the
+  // guest's sole external interface. Accept selecting or clearing en0, but never
+  // turn an unknown or loopback-only scope into unrestricted host access. Like the
+  // other advisory policy options below, a get reports no host-level binding.
+  if (domain == AF_INET && level == IPPROTO_IP && opt == kIpBoundIf) {
+    if (!get) {
+      if (a[4] != sizeof(int32_t)) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[3], sizeof(int32_t))) return Sys::fail(d::EFAULT_);
+      int32_t index = *gp<int32_t>(a[3]);
+      return index == 0 || index == static_cast<int32_t>(kInterfaceIndex)
+                 ? Sys::ok()
+                 : Sys::fail(d::ENXIO_);
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < sizeof(int32_t)) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], sizeof(int32_t))) return Sys::fail(d::EFAULT_);
+    *gp<int32_t>(a[3]) = 0;
+    *len = sizeof(int32_t);
+    return Sys::ok();
+  }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   bool nosigpipe = false;
   bool policy = false;  // advisory Darwin options: set is accepted, get answers 0
@@ -913,7 +937,11 @@ Sys necp_action(const uint64_t* a) {
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
       bool up = ipv4_route();
-      Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
+      // XNU marks a default route RTF_GLOBAL and reports it to Network.framework as
+      // NECP_CLIENT_RESULT_FLAG_IS_GLOBAL_INTERNET. IPv4 + SATISFIED alone describes a
+      // local-only path, which Internet-required services reject even when sockets work.
+      constexpr uint32_t kOnlineFlags = 0x4u | 0x20u | 0x100000u;
+      Field result[] = {{7, 4, up ? kOnlineFlags : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       if (size < sizeof result) return Sys::fail(d::ERANGE_);
       memcpy(buf, result, sizeof result);
       return Sys::ok(sizeof result);
@@ -1136,7 +1164,7 @@ void net_lo_closed(int port) {
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
 // falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
-Sys resolve4(const uint64_t* a) {
+Sys resolve4_impl(const uint64_t* a) {
   if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
     return Sys::fail(d::EFAULT_);
@@ -1184,7 +1212,232 @@ Sys resolve4(const uint64_t* a) {
   return Sys::ok();
 }
 
-bool net_call(int n, const uint64_t* a, Sys* out) {
+// A bounded, allocation-free trace for network diagnosis. Unlike --log trap, this does not
+// dump Mach IPC, kqueue, or packet contents. --only applies to kNet just as it does to kTrap.
+namespace {
+// Per process (fork gives each daemon its own budget), so one chatty daemon cannot hide another.
+std::atomic<unsigned> g_net_trace_lines{0};
+constexpr unsigned kNetTraceLimit = 4096;
+
+void net_logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void net_logf(const char* fmt, ...) {
+  unsigned line = g_net_trace_lines.fetch_add(1, std::memory_order_relaxed);
+  if (line > kNetTraceLimit) return;
+  if (line == kNetTraceLimit) {
+    logf("ikernel: net trace limit (%u lines) reached; further network records suppressed",
+         kNetTraceLimit);
+    return;
+  }
+  char text[640];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(text, sizeof text, fmt, ap);
+  va_end(ap);
+  logf("[net tid %ld %s] %s", syscall(SYS_gettid), g_exe_path, text);
+}
+
+void trace_address(uint64_t ptr, uint32_t len, char* out, size_t cap) {
+  if (!ptr) {
+    snprintf(out, cap, "connected");
+    return;
+  }
+  if (len < 2 || !vm::range_in_guest(ptr, 2)) {
+    snprintf(out, cap, "<invalid:%#llx/%u>", (unsigned long long)ptr, len);
+    return;
+  }
+  const auto* p = gp<const uint8_t>(ptr);
+  if (p[1] == 2 && len >= 16 && vm::range_in_guest(ptr, 16)) {
+    unsigned port = (unsigned(p[2]) << 8) | p[3];
+    snprintf(out, cap, "%u.%u.%u.%u:%u", p[4], p[5], p[6], p[7], port);
+    return;
+  }
+  if (p[1] == 30 && len >= 28 && vm::range_in_guest(ptr, 28)) {
+    char ip[INET6_ADDRSTRLEN];
+    unsigned port = (unsigned(p[2]) << 8) | p[3];
+    if (inet_ntop(AF_INET6, p + 8, ip, sizeof ip))
+      snprintf(out, cap, "[%s]:%u", ip, port);
+    else
+      snprintf(out, cap, "<ipv6>");
+    return;
+  }
+  snprintf(out, cap, "family=%u len=%u", p[1], len);
+}
+
+bool trace_unix_fd(int fd) {
+  sockaddr_storage addr{};
+  socklen_t len = sizeof addr;
+  return getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0 &&
+         addr.ss_family == AF_UNIX;
+}
+
+bool trace_skip(int n, const uint64_t* a, const Sys& r) {
+  if (n != B_socket && n != B_necp_open && n != B_necp_client_action &&
+      trace_unix_fd(static_cast<int>(a[0]))) return true;
+  if (n == B_socket) return a[0] == 1;
+  if (n == B_connect || n == B_connect_nocancel || n == B_bind)
+    return a[1] && vm::range_in_guest(a[1], 2) && gp<uint8_t>(a[1])[1] == 1;
+  if (n == B_sendto || n == B_sendto_nocancel)
+    return a[4] && vm::range_in_guest(a[4], 2) && gp<uint8_t>(a[4])[1] == 1;
+  if (r.err) return false;
+  switch (n) {
+    case B_sendto: case B_sendto_nocancel: return !a[4];
+    case B_socketpair: case B_accept: case B_accept_nocancel:
+    case B_recvfrom: case B_recvfrom_nocancel: case B_recvmsg: case B_recvmsg_nocancel:
+    case B_sendmsg: case B_sendmsg_nocancel:
+      return true;
+    default: return false;
+  }
+}
+
+void trace_net_call(int n, const uint64_t* a, const Sys& r) {
+  if (trace_skip(n, a, r)) return;
+  const char* name = n >= 0 && n < static_cast<int>(sizeof kBsd / sizeof kBsd[0]) && kBsd[n].name
+                         ? kBsd[n].name : "?";
+  if (n == B_socket) {
+    if (r.err) net_logf("socket(%llu, %llu, %llu) = errno %d",
+                        (unsigned long long)a[0], (unsigned long long)a[1],
+                        (unsigned long long)a[2], r.err);
+    else net_logf("socket(%llu, %#llx, %llu) = fd %llu",
+                  (unsigned long long)a[0], (unsigned long long)a[1],
+                  (unsigned long long)a[2], (unsigned long long)r.v0);
+    return;
+  }
+  if (n == B_connectx) {
+    char dst[96] = "<invalid>", src[96] = "any";
+    uint32_t srcif = 0;
+    if (vm::range_in_guest(a[1], 40)) {
+      const auto* ep = gp<const uint8_t>(a[1]);
+      memcpy(&srcif, ep, 4);
+      uint64_t src_ptr, dst_ptr;
+      uint32_t src_len, dst_len;
+      memcpy(&src_ptr, ep + 8, 8);
+      memcpy(&src_len, ep + 16, 4);
+      memcpy(&dst_ptr, ep + 24, 8);
+      memcpy(&dst_len, ep + 32, 4);
+      trace_address(dst_ptr, dst_len, dst, sizeof dst);
+      if (src_ptr) trace_address(src_ptr, src_len, src, sizeof src);
+    }
+    if (r.err) net_logf("connectx(fd %llu, srcif %u, src %s, dst %s, flags %#llx, assoc %llu) = errno %d",
+                        (unsigned long long)a[0], srcif, src, dst,
+                        (unsigned long long)a[3], (unsigned long long)a[5], r.err);
+    else net_logf("connectx(fd %llu, srcif %u, src %s, dst %s, flags %#llx, assoc %llu) = %llu",
+                  (unsigned long long)a[0], srcif, src, dst,
+                  (unsigned long long)a[3], (unsigned long long)a[5], (unsigned long long)r.v0);
+    return;
+  }
+  if (n == B_connect || n == B_connect_nocancel || n == B_bind ||
+      n == B_sendto || n == B_sendto_nocancel) {
+    uint64_t ptr = (n == B_sendto || n == B_sendto_nocancel) ? a[4] : a[1];
+    uint32_t len = static_cast<uint32_t>((n == B_sendto || n == B_sendto_nocancel) ? a[5] : a[2]);
+    char dst[96];
+    trace_address(ptr, len, dst, sizeof dst);
+    if (r.err) net_logf("%s(fd %llu, %s) = errno %d", name, (unsigned long long)a[0], dst, r.err);
+    else net_logf("%s(fd %llu, %s) = %llu", name, (unsigned long long)a[0], dst,
+                  (unsigned long long)r.v0);
+    return;
+  }
+  if (n == B_getpeername || n == B_getsockname) {
+    char peer[96] = "<none>";
+    if (!r.err && vm::range_in_guest(a[2], 4)) trace_address(a[1], *gp<uint32_t>(a[2]), peer, sizeof peer);
+    if (r.err) net_logf("%s(fd %llu) = errno %d", name, (unsigned long long)a[0], r.err);
+    else net_logf("%s(fd %llu) = %s", name, (unsigned long long)a[0], peer);
+    return;
+  }
+  if (n == B_getsockopt || n == B_setsockopt) {
+    uint32_t len = 0;
+    int32_t value = 0;
+    bool have_value = false;
+    if (n == B_setsockopt) {
+      len = static_cast<uint32_t>(a[4]);
+      if (len >= 4 && vm::range_in_guest(a[3], 4)) {
+        memcpy(&value, gp<void>(a[3]), 4);
+        have_value = true;
+      }
+    } else if (vm::range_in_guest(a[4], 4)) {
+      memcpy(&len, gp<void>(a[4]), 4);
+      if (!r.err && len >= 4 && vm::range_in_guest(a[3], 4)) {
+        memcpy(&value, gp<void>(a[3]), 4);
+        have_value = true;
+      }
+    }
+    if (r.err)
+      net_logf("%s(fd %llu, level %#llx, opt %#llx, len %u) = errno %d", name,
+               (unsigned long long)a[0], (unsigned long long)a[1],
+               (unsigned long long)a[2], len, r.err);
+    else if (have_value)
+      net_logf("%s(fd %llu, level %#llx, opt %#llx, len %u) = 0, value %d (%#x)", name,
+               (unsigned long long)a[0], (unsigned long long)a[1],
+               (unsigned long long)a[2], len, value, static_cast<unsigned>(value));
+    else
+      net_logf("%s(fd %llu, level %#llx, opt %#llx, len %u) = 0", name,
+               (unsigned long long)a[0], (unsigned long long)a[1],
+               (unsigned long long)a[2], len);
+    return;
+  }
+  if (n == B_necp_client_action) {
+    if (r.err)
+      net_logf("necp_client_action(fd %llu, action %llu, id_len %llu, buffer_len %llu) = errno %d",
+               (unsigned long long)a[0], (unsigned long long)a[1],
+               (unsigned long long)a[3], (unsigned long long)a[5], r.err);
+    else if ((a[1] == 4 || a[1] == 16 || a[1] == 26) && r.v0 >= 9 &&
+             vm::range_in_guest(a[4], r.v0)) {
+      uint32_t flags = 0;
+      memcpy(&flags, gp<uint8_t>(a[4]) + 5, 4);
+      net_logf("necp_client_action(fd %llu, action %llu) = %llu bytes, route flags %#x",
+               (unsigned long long)a[0], (unsigned long long)a[1],
+               (unsigned long long)r.v0, flags);
+    } else
+      net_logf("necp_client_action(fd %llu, action %llu, id_len %llu, buffer_len %llu) = %llu",
+               (unsigned long long)a[0], (unsigned long long)a[1],
+               (unsigned long long)a[3], (unsigned long long)a[5], (unsigned long long)r.v0);
+    return;
+  }
+  if (r.err && (r.err == d::EAGAIN_ || r.err == d::EINTR_)) return;
+  if (r.err)
+    net_logf("%s(%#llx, %#llx, %#llx, %#llx) = errno %d", name,
+             (unsigned long long)a[0], (unsigned long long)a[1],
+             (unsigned long long)a[2], (unsigned long long)a[3], r.err);
+  else
+    net_logf("%s(%#llx, %#llx, %#llx, %#llx) = %llu", name,
+             (unsigned long long)a[0], (unsigned long long)a[1],
+             (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)r.v0);
+}
+}  // namespace
+
+Sys resolve4(const uint64_t* a) {
+  Sys r = resolve4_impl(a);
+  if (log_on(Log::kNet)) {
+    char name[256] = "<invalid>";
+    if (a[5] < sizeof name && vm::range_in_guest(a[4], a[5])) {
+      memcpy(name, gp<void>(a[4]), a[5]);
+      name[a[5]] = 0;
+      for (size_t i = 0; i < a[5]; ++i)
+        if (static_cast<unsigned char>(name[i]) < 0x20 || name[i] == 0x7f) name[i] = '.';
+    }
+    if (r.err) {
+      net_logf("resolve4(%s) = errno %d", name, r.err);
+    } else {
+      size_t len = 0;
+      if (vm::range_in_guest(a[3], sizeof len)) memcpy(&len, gp<void>(a[3]), sizeof len);
+      char addresses[160] = "none";
+      size_t used = 0;
+      if (len && vm::range_in_guest(a[2], len)) {
+        addresses[0] = 0;
+        const auto* ip = gp<const uint8_t>(a[2]);
+        for (size_t off = 0; off + 4 <= len && off < 16; off += 4) {
+          int n = snprintf(addresses + used, sizeof addresses - used, "%s%u.%u.%u.%u",
+                           off ? "," : "", ip[off], ip[off + 1], ip[off + 2], ip[off + 3]);
+          if (n < 0 || static_cast<size_t>(n) >= sizeof addresses - used) break;
+          used += static_cast<size_t>(n);
+        }
+      }
+      net_logf("resolve4(%s) = %s", name, addresses);
+    }
+  }
+  return r;
+}
+
+bool net_call_impl(int n, const uint64_t* a, Sys* out) {
   int fd = a[0];
   switch (n) {
     case B_socket: *out = open_socket(a[0], a[1], a[2]); return true;
@@ -1318,5 +1571,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_necp_client_action: *out = necp_action(a); return true;
     default: return false;
   }
+}
+
+bool net_call(int n, const uint64_t* a, Sys* out) {
+  if (!net_call_impl(n, a, out)) return false;
+  if (log_on(Log::kNet)) trace_net_call(n, a, *out);
+  return true;
 }
 }  // namespace idroid::trap

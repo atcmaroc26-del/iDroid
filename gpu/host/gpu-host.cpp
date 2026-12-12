@@ -406,7 +406,7 @@ struct EventPort {
 };
 
 // A guest process's client: its context, its blocks and its queues.
-struct Client {
+struct Client : std::enable_shared_from_this<Client> {
   uint64_t id = 0;
   uint64_t key = 0;
   std::string name;  // its process, for the log
@@ -421,6 +421,8 @@ struct Client {
   uint64_t creating_queue = 0;
   uint64_t wakes = 0;
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
+  // Verbose counters have their own lock: decoding and formatting never hold Host::lock_.
+  std::mutex stats_lock;
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
@@ -429,6 +431,17 @@ struct Client {
   std::chrono::steady_clock::time_point calls_since;
   // And what was in the command buffers it posted meanwhile: encoders by kind, draws, bytes.
   uint64_t posted_buffers = 0, posted_bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
+};
+
+struct PostedLook {
+  std::shared_ptr<Client> client;
+  RgfxQueueCreate queue;
+  uint64_t seen = 0, producer = 0;
+};
+
+struct GpuCompletion {
+  std::shared_ptr<Client> client;
+  uint64_t start_ns = 0, end_ns = 0;
 };
 
 class Host {
@@ -944,6 +957,8 @@ class Host {
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
       take_display_ring();
+      posted_looks_.clear();
+      gpu_completions_.clear();
       {
         std::lock_guard<std::mutex> hold(lock_);
         bool completed = false;
@@ -952,9 +967,19 @@ class Host {
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
             uint64_t producer = load64(complete + kProducer);
-            if (g_verbose) note_posted(*c, q);
+            if (g_verbose) {
+              volatile uint8_t* submit = region_ + q.create.submit_offset;
+              const uint64_t posted = load64(submit + kProducer);
+              if (g_trace) {
+                // Explicit tracing pairs each completion with its submission's decoded text.
+                // Keep that profiling mode ordered; ordinary -v takes the deferred path below.
+                q.posted_seen = note_posted(*c, q.create, q.posted_seen, posted);
+              } else if (!q.posted_seen || posted != q.posted_seen) {
+                posted_looks_.push_back({c, q.create, q.posted_seen, posted});
+              }
+            }
             if (producer == q.last_producer) continue;
-            completed |= note_completed(*c, q, complete, producer);
+            completed |= note_completed(*c, q, complete, producer, &gpu_completions_);
             q.last_producer = producer;
             if (producer != load64(complete + kConsumer)) {
               c->wakes++;
@@ -965,6 +990,22 @@ class Host {
         }
         if (completed) queues_changed_.notify_all();
       }
+      // A WaitCompletions waiter can now reacquire lock_ and return immediately. Command-buffer
+      // copies, op decoding and log formatting are diagnostics, not part of its wakeup path.
+      for (const PostedLook& look : posted_looks_) {
+        const uint64_t seen = note_posted(*look.client, look.queue, look.seen, look.producer);
+        std::lock_guard<std::mutex> hold(lock_);
+        auto client = clients_.find(look.client->id);
+        if (client == clients_.end() || client->second != look.client) continue;
+        for (Queue& q : client->second->queues)
+          if (q.create.obj_id == look.queue.obj_id && q.create.submit_offset == look.queue.submit_offset &&
+              q.posted_seen == look.seen) {
+            q.posted_seen = seen;
+            break;
+          }
+      }
+      for (const GpuCompletion& done : gpu_completions_)
+        note_gpu_time(*done.client, done.start_ns, done.end_ns);
     }
   }
 
@@ -1193,7 +1234,7 @@ class Host {
   }
 
   Client* new_client(int peer) {
-    auto c = std::make_unique<Client>();
+    auto c = std::make_shared<Client>();
     c->name = peer_name(peer);
     uint64_t key = 0;
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
@@ -1356,27 +1397,43 @@ class Host {
         g_verbose
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
             : 0;
-    std::lock_guard<std::mutex> hold(lock_);
-    if (--c.calls == 0 && c.closed) c.wakes_changed.notify_all();
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      if (--c.calls == 0 && c.closed) c.wakes_changed.notify_all();
+    }
     if (g_verbose) note_call(c, rq.op, rq.selector, took);
     return r;
   }
 
   // -v: once a second while a client calls, its calls by operation and selector: how many, and
-  // how long they took here in all (lock_ held). The wait for completions is listed apart and is
+  // how long they took here in all. Only the counters take stats_lock; formatting and the log
+  // happen after it is released. The wait for completions is listed apart and is
   // in neither sum: it is the process's completion thread asleep until its next completion, which
   // fills every second, with the screen still or at its full rate.
   void note_call(Client& c, uint32_t op, uint32_t selector, uint64_t micros) {
     const auto now = std::chrono::steady_clock::now();
-    if (c.calls_noted.empty()) c.calls_since = now;
-    auto& one = c.calls_noted[(uint64_t{op} << 32) | selector];
-    one.first++;
-    one.second += micros;
-    if (now - c.calls_since < std::chrono::seconds(1)) return;
+    std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls;
+    std::map<uint32_t, uint64_t> submits;
+    uint64_t refusal_hits = 0;
+    std::chrono::steady_clock::time_point since;
+    {
+      std::lock_guard<std::mutex> hold(c.stats_lock);
+      if (c.calls_noted.empty()) c.calls_since = now;
+      auto& one = c.calls_noted[(uint64_t{op} << 32) | selector];
+      one.first++;
+      one.second += micros;
+      if (now - c.calls_since < std::chrono::seconds(1)) return;
+      calls.swap(c.calls_noted);
+      submits.swap(c.submits_noted);
+      refusal_hits = c.refusal_cache_hits;
+      c.refusal_cache_hits = 0;
+      since = c.calls_since;
+      c.calls_since = now;
+    }
     constexpr uint64_t kAsleep = (uint64_t{gpulink::kMethod} << 32) | kRgfxAccelMethodWaitCompletions;
     std::string all, asleep;
     uint64_t count = 0, sum = 0;
-    for (const auto& [key, v] : c.calls_noted) {
+    for (const auto& [key, v] : calls) {
       char text[80];
       snprintf(text, sizeof text, " %u/%#x:%llux%.1fms", static_cast<unsigned>(key >> 32),
                static_cast<unsigned>(key & 0xffffffff), (unsigned long long)v.first, v.second / 1e3);
@@ -1387,18 +1444,13 @@ class Host {
       all += text;
       count += v.first, sum += v.second;
     }
-    if (!c.submits_noted.empty()) all += "; submits by type";
-    for (const auto& [type, n] : c.submits_noted) all += " " + std::to_string(type) + ":" + std::to_string(n);
-    c.submits_noted.clear();
-    if (c.refusal_cache_hits) {
-      all += "; refusal cache hits " + std::to_string(c.refusal_cache_hits);
-      c.refusal_cache_hits = 0;
-    }
+    if (!submits.empty()) all += "; submits by type";
+    for (const auto& [type, n] : submits) all += " " + std::to_string(type) + ":" + std::to_string(n);
+    if (refusal_hits) all += "; refusal cache hits " + std::to_string(refusal_hits);
     if (!all.empty() && !asleep.empty()) all += ";";
     all += asleep;
     say("calls: %s: %llu in %.2f s, %.1f ms here;%s", c.name.c_str(), (unsigned long long)count,
-        std::chrono::duration<double>(now - c.calls_since).count(), sum / 1e3, all.c_str());
-    c.calls_noted.clear();
+        std::chrono::duration<double>(now - since).count(), sum / 1e3, all.c_str());
   }
 
   int32_t dispatch(Client& c, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
@@ -1670,7 +1722,10 @@ class Host {
             if (it != refused_pipelines_.end()) {
               if (std::chrono::steady_clock::now() - it->second.at < kRefusalCacheTtl) {
                 cached = it->second.reply;
-                if (g_verbose) c.refusal_cache_hits++;
+                if (g_verbose) {
+                  std::lock_guard<std::mutex> stats(c.stats_lock);
+                  c.refusal_cache_hits++;
+                }
               } else {
                 refused_pipelines_.erase(it);
               }
@@ -1717,7 +1772,7 @@ class Host {
         if (g_trace) note_texture(struct_in, size);
         if (g_verbose) {
           // For the client's `calls:` line: which messages still come one a call.
-          std::lock_guard<std::mutex> hold(lock_);
+          std::lock_guard<std::mutex> hold(c.stats_lock);
           c.submits_noted[type]++;
         }
         std::vector<uint8_t> reply;
@@ -2165,7 +2220,8 @@ class Host {
     kinds_[obj_id] = memoryless ? static_cast<char>(toupper(kind)) : kind;
   }
 
-  bool note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer) {
+  bool note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer,
+                      std::vector<GpuCompletion>* completions) {
     const uint64_t data = q.create.complete_data_size;
     if (!data || producer - q.last_producer > data) return false;  // (overrun: nothing to read whole)
     bool moved = false;
@@ -2190,7 +2246,7 @@ class Host {
         RgfxCbComplete done;
         if (g_verbose && words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
-          note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns);
+          completions->push_back({c.shared_from_this(), done.gpu_start_ns, done.gpu_end_ns});
           if (g_trace) {
             std::lock_guard<std::mutex> tracing(trace_lock_);
             if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
@@ -2208,19 +2264,16 @@ class Host {
     return moved;
   }
 
-  // -v: what a client posted on a queue since the last look (lock_ held, the service thread):
-  // its command buffers' encoders and draws, counted for the second's line of the log. The
-  // ring's producer is where a record ends, so a look begins where the last one ended.
-  void note_posted(Client& c, Queue& q) {
-    volatile uint8_t* ring = region_ + q.create.submit_offset;
-    const uint64_t data = q.create.submit_data_size;
-    const uint64_t producer = load64(ring + kProducer);
-    if (!data || !q.posted_seen || producer - q.posted_seen > data) {  // (the first look, or an overrun)
-      q.posted_seen = producer;
-      return;
-    }
+  // -v: a snapshot of what a client posted on a queue, decoded after lock_ is released. The
+  // ring's producer is where a record ends, so a look begins where the last one ended. Only the
+  // final counter merge takes stats_lock; the service thread alone advances posted_seen.
+  uint64_t note_posted(Client& c, const RgfxQueueCreate& queue, uint64_t seen, uint64_t producer) {
+    volatile uint8_t* ring = region_ + queue.submit_offset;
+    const uint64_t data = queue.submit_data_size;
+    if (!data || !seen || producer - seen > data) return producer;  // first look, or an overrun
+    uint64_t buffers = 0, bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
     static constexpr size_t kPostedScratchCap = 256u << 10;
-    for (uint64_t at = q.posted_seen; at + 8 <= producer;) {
+    for (uint64_t at = seen; at + 8 <= producer;) {
       uint32_t words[2];
       memcpy(words, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data), sizeof words);
       if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data || words[1] > producer - at) break;
@@ -2254,8 +2307,8 @@ class Host {
       }
       if (whole) {
         const std::vector<uint8_t>& record = *rec_ptr;
-        ++c.posted_buffers;
-        c.posted_bytes += record.size();
+        ++buffers;
+        bytes += record.size();
         std::string text;  // --trace: its encoders, and each render pass's first colour and draws
         std::string kernel;  // the compute encoder's, as last set
         uint32_t pass_draws = 0;
@@ -2272,7 +2325,7 @@ class Host {
           // body is not read.
           if (h.len < sizeof h || h.len % 8 || h.len > record.size() - o) break;
           if (h.tag == 1) {
-            ++c.passes;
+            ++passes;
             if (g_trace) {
               end_pass();
               in_pass = true;
@@ -2320,10 +2373,10 @@ class Host {
               }
             }
           } else if (h.tag == 2) {
-            ++c.computes;
+            ++computes;
             if (g_trace) end_pass(), text += " C";
           } else if (h.tag == 3) {
-            ++c.blits;
+            ++blits;
             if (g_trace) end_pass(), text += " B";
           } else if (g_trace && (h.tag == 5 || h.tag == 6) && h.len >= sizeof h + 16) {
             uint64_t body[2];
@@ -2423,13 +2476,13 @@ class Host {
             snprintf(one, sizeof one, " %s%llux%llu*%llux%llu", h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS ? "grid" : "groups",
                      (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[3], (unsigned long long)d[4]);
             text += one;
-            ++c.dispatches;
+            ++dispatches;
           } else if (g_trace && h.tag == 8) {
             end_pass(), text += " ask";
           } else if (h.tag >= 4102 && h.tag <= 4113) {
-            ++c.draws, ++pass_draws;
+            ++draws, ++pass_draws;
           } else if (h.tag >= 8205 && h.tag <= 8208) {
-            ++c.dispatches;
+            ++dispatches;
           }
           o += h.len;
         }
@@ -2438,18 +2491,29 @@ class Host {
           char tail[40];
           snprintf(tail, sizeof tail, " (%zu bytes)", record.size());
           std::lock_guard<std::mutex> tracing(trace_lock_);
-          posted_text_[{q.create.obj_id, seqno}] = text + tail;
+          posted_text_[{queue.obj_id, seqno}] = text + tail;
         }
       }
       at += words[1];
     }
-    q.posted_seen = producer;
+    {
+      std::lock_guard<std::mutex> hold(c.stats_lock);
+      c.posted_buffers += buffers;
+      c.posted_bytes += bytes;
+      c.passes += passes;
+      c.computes += computes;
+      c.blits += blits;
+      c.draws += draws;
+      c.dispatches += dispatches;
+    }
+    return producer;
   }
 
   // -v: once a second while a client's command buffers complete, how many did and how long
   // the GPU ran for them (as the device says: its clock's start and end of each).
   void note_gpu_time(Client& c, uint64_t start_ns, uint64_t end_ns) {
     if (!start_ns || end_ns < start_ns) return;
+    std::lock_guard<std::mutex> hold(c.stats_lock);
     if (!c.gpu_first_ns) c.gpu_first_ns = start_ns;
     ++c.gpu_buffers;
     c.gpu_ns += end_ns - start_ns;
@@ -3060,6 +3124,8 @@ class Host {
   std::condition_variable irq_changed_;
   uint64_t raised_ = 0;
   std::vector<uint8_t> posted_scratch_;  // reused by service_loop's note_posted()
+  std::vector<PostedLook> posted_looks_;       // service_loop's snapshots, outside lock_
+  std::vector<GpuCompletion> gpu_completions_; // completed GPU spans to account outside lock_
   std::thread service_;
   uint64_t consumed_ = 0;  // the control completion ring's count (the service thread's)
 
@@ -3078,7 +3144,7 @@ class Host {
   uint64_t produced_ = 0;
   uint64_t seqno_ = 0;
 
-  std::mutex lock_;  // all below, and every Client
+  std::mutex lock_;  // all below and Client runtime state (Client::stats_lock is separate)
   std::condition_variable replies_changed_;  // waiters_
   std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
   std::condition_variable events_changed_;   // events_ (display_wait)
@@ -3092,7 +3158,7 @@ class Host {
   };
   static constexpr auto kRefusalCacheTtl = std::chrono::seconds(30);
   std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
-  std::map<uint64_t, std::unique_ptr<Client>> clients_;
+  std::map<uint64_t, std::shared_ptr<Client>> clients_;
   uint64_t client_ids_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
   uint32_t context_units_ = kRgfxContextOldSpanUnits;
