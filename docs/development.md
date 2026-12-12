@@ -99,7 +99,33 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--panel-port N` | TCP port for the panel link (`0` disables it) |
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
-| `--refresh HZ` | Panel refresh rate (default `60`): caps Core Animation's display beat and requests that refresh rate from Android |
+| `--refresh HZ` | Panel refresh rate (default `60`): sets Core Animation's display beat for the boot, read from the argument once at startup. The Android app also requests that rate for its window and panel layer, and it moves those requests with battery saver while the guest runs (60 Hz with saver on, back to the guest's own rate with saver off). The guest's own beat stays at the boot value until reboot, which is the capped peak whether saver was on at boot or not. While saver is on the guest may pace above the 60 Hz panel until saver turns off |
+
+### Panel settings and the input path (phone)
+
+- **Refresh cap** (`panel`/`refresh-cap`: Automatic `0`, Stable `60`, or `120`, chosen by
+  `RefreshRatePolicy`). The app requests the highest same-resolution mode that is within both
+  the display's peak and the cap; an advertised fractional rate (119.88 Hz) is kept rather than
+  rounded. Dynamic battery saver still caps the live window/layer request to 60 Hz, but the
+  guest's Core Animation beat is fixed at boot (`--refresh`), so changing the cap for the guest's
+  own pacing needs a reboot. Stable 60 is an A/B diagnostic for frame-pacing problems, not a
+  default: it cannot fix a GPU completion-wait or render-pass bottleneck by itself.
+- **Touch batching and reconnects** (`PanelPacketBatch`, `PanelLink`). One `ACTION_MOVE`
+  replays every historical sample in order, each with its own `TIME`, as a single queued write;
+  the writer coalesces only packets already queued (never waiting to fill a batch). Every queued
+  packet carries the connection generation it was created on: after a reconnect, a stale packet
+  is dropped rather than sent to the new server, and the new connection's head packet is left
+  queued. `PanelPerformanceTest` (host JVM) covers the wire format, coalescing bound, reconnect
+  generations, and refresh caps; `tests/host/panelinputtest.cpp` covers the kernel's decoder
+  against fragmented and coalesced streams.
+- **Guest navigation bar** (`panel`/`guest-navigation`, off by default; `GuestNavigationBar`).
+  Reserves stable space above Android's bottom gesture zone (using ignoring-visibility insets so
+  a transient system-bar peek does not resize the `SurfaceView`), and hides in picture-in-picture.
+  Back synthesizes a left-edge swipe, Home sends HID consumer `0x40` down/up, and App Switcher a
+  bottom-edge swipe with a hold; each holds a finger slot invalidated by a serial on any real
+  touch, disconnect, Home, or backgrounding. The fourth button cancels guest touches and calls
+  `moveTaskToBack`. None of these change Android's own navigation mode, and their gesture
+  acceptance on a given guest/host needs on-device confirmation.
 
 ## Panel link & audio link (`tools/panel.py`)
 

@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.hardware.display.DisplayManager;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
 
@@ -366,12 +367,47 @@ final class Gpu {
         Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
-        // iOS draws as often as this screen refreshes at its fastest.
-        float fastest = 0;
-        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
-        if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        // iOS draws as often as this screen refreshes, up to the rate the system allows.
+        // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
+        // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.
+        // Sampled at boot, this fixes the guest's beat for the session: kernel/main.cpp
+        // takes it from --refresh into the guest's environment once, and nothing can
+        // change it short of a reboot. The boot rate ignores battery saver: capping it
+        // at 60 Hz under saver would latch the guest there for the whole session.
+        // PanelView caps only its own window and layer requests at 60 Hz while saver
+        // is on, and lets them back to the guest's rate when saver goes off. While
+        // saver is on the guest may pace above the 60 Hz panel until saver turns off.
+        int cap = c.getSharedPreferences(RefreshRatePolicy.PREFS, Context.MODE_PRIVATE)
+                .getInt(RefreshRatePolicy.KEY, RefreshRatePolicy.AUTO);
+        float allowed = allowedRate(c, false, cap);
+        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
+    }
+
+    static float allowedRate(Context c, boolean saver) {
+        return allowedRate(c, saver, RefreshRatePolicy.AUTO);
+    }
+
+    /**
+     * The rate the default display may refresh at: the highest mode at its current
+     * resolution at or under both the system's per-user peak and `requestedCap`
+     * (`saver`: also capped at 60 Hz). 0 with no display. Boot ignores saver so it
+     * does not latch the guest at 60 Hz; an explicit user cap still applies.
+     */
+    static float allowedRate(Context c, boolean saver, int requestedCap) {
+        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+        if (d == null) return 0;
+        float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
+        Display.Mode active = d.getMode();
+        Display.Mode[] supported = d.getSupportedModes();
+        float[] rates = new float[supported.length];
+        int count = 0;
+        for (Display.Mode m : supported)
+            if (m.getPhysicalWidth() == active.getPhysicalWidth()
+                    && m.getPhysicalHeight() == active.getPhysicalHeight())
+                rates[count++] = m.getRefreshRate();
+        return RefreshRatePolicy.choose(active.getRefreshRate(), peak, java.util.Arrays.copyOf(rates, count),
+                requestedCap, saver);
     }
 
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */

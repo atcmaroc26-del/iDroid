@@ -52,10 +52,16 @@ class FrameHint {
     std::lock_guard<std::mutex> hold(lock_);
     if (!load()) return;
     const int64_t now = now_ns();
-    if (now - threads_at_ >= kSecondNs) update_threads(now);
+    if (threads_at_ == 0 || now - threads_at_ >= kThreadRefreshNs) update_threads(now);
     if (!session_) return;
-    if (period_ns != target_ns_ && update_target_(session_, period_ns) == 0) target_ns_ = period_ns;
-    report_(session_, actual_ns);
+    const int64_t effective_target = (period_ns * 3) / 4;
+    if (effective_target != target_ns_ && update_target_(session_, effective_target) == 0)
+      target_ns_ = effective_target;
+    int64_t reported_ns = actual_ns;
+    if (last_report_at_ > 0 && now - last_report_at_ > kIdleGapNs)
+      reported_ns = std::max(actual_ns, effective_target * 2);
+    last_report_at_ = now;
+    report_(session_, reported_ns);
     note(now, actual_ns);
   }
 
@@ -68,6 +74,8 @@ class FrameHint {
   using SetThreads = int (*)(void* session, const pid_t* tids, size_t size);
 
   static constexpr int64_t kSecondNs = 1000000000;
+  static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
+  static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
 
   static int64_t now_ns() {
@@ -153,6 +161,7 @@ class FrameHint {
   SetThreads set_threads_ = nullptr;
   std::vector<int32_t> tids_;  // the session's
   int64_t threads_at_ = 0;     // when they were last read
+  int64_t last_report_at_ = 0;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;
   std::vector<int64_t> times_;

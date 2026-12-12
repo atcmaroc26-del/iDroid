@@ -9,6 +9,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 
 /**
@@ -50,11 +51,12 @@ final class PanelLink {
     private final Listener listener;
     private final android.content.Context context;
     private MotionSensors sensors;
-    private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<PanelPacketBatch.Envelope> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
     private boolean started;
     private int port = PORT;
     private volatile Socket socket;
+    private long generation;  // guarded by this: identifies the connection each packet was queued for
     private long touchTime;  // the time the server has for the touches and samples that follow
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
     private Thread reader, writer;
@@ -99,11 +101,19 @@ final class PanelLink {
      * 0: now, as the server gets it.
      */
     synchronized void touch(long nanos, int finger, int phase, float x, float y) {
-        if (nanos != touchTime) {
-            touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
-        }
+        time(nanos);
         send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+    }
+
+    /**
+     * Queues every sample of one MotionEvent in order, with one allocation and one writer
+     * wakeup for the event. A batch always starts with its own TIME, so a sensor callback on
+     * another thread cannot change the clock its samples inherit.
+     */
+    synchronized void touch(PanelPacketBatch batch) {
+        if (batch.isEmpty()) return;
+        touchTime = batch.lastTime();
+        enqueue(batch.toByteArray());
     }
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
@@ -160,7 +170,11 @@ final class PanelLink {
     }
 
     private void send(ByteBuffer packet) {
-        if (socket != null) outgoing.offer(packet.array());
+        enqueue(packet.array());
+    }
+
+    private synchronized void enqueue(byte[] packet) {
+        if (socket != null) outgoing.offer(new PanelPacketBatch.Envelope(generation, packet));
     }
 
     private void readLoop() {
@@ -173,6 +187,7 @@ final class PanelLink {
                 s.setTcpNoDelay(true);
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
+                    ++generation;
                     outgoing.clear();
                     touchTime = 0;
                     socket = s;
@@ -220,18 +235,28 @@ final class PanelLink {
     }
 
     private void writeLoop() {
+        ArrayList<byte[]> drained = new ArrayList<>();
+        java.io.ByteArrayOutputStream batch = new java.io.ByteArrayOutputStream(2048);
         while (running) {
+            Socket attempted = null;
             try {
-                byte[] packet = outgoing.take();
-                Socket s = socket;
-                if (s == null) continue;
-                OutputStream out = s.getOutputStream();
-                out.write(packet);
-                out.flush();
+                PanelPacketBatch.Envelope first = outgoing.take();
+                long current;
+                synchronized (this) {
+                    attempted = socket;
+                    current = generation;
+                }
+                // Never send a dead connection's packet on its replacement. A newer
+                // connection's packets stay queued behind this stale one for the next pass.
+                if (attempted == null || first.generation != current) continue;
+                PanelPacketBatch.drainGeneration(outgoing, current, drained);
+                PanelPacketBatch.writePackets(attempted.getOutputStream(), first.packet, drained, batch);
             } catch (InterruptedException e) {
                 return;
             } catch (IOException e) {
-                // The reader notices the broken connection and reconnects.
+                // Close the socket that failed, never a replacement the reader may already
+                // have installed. Its reader wakes at once instead of leaving a stalled queue.
+                if (attempted != null) try { attempted.close(); } catch (IOException ignored) { }
             }
         }
     }
